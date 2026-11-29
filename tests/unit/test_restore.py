@@ -85,7 +85,8 @@ def _sent_lines(plan) -> list[str]:
 def test_ios_plan_drops_headers_comments_and_end_and_keeps_order():
     plan = plan_restore(IOS_BACKUP, Platform.IOS)
     lines = _sent_lines(plan)
-    assert lines[:3] == ["version 15.2", "hostname sa-as01", f"enable secret 9 {ENABLE}"]
+    assert lines[:2] == ["hostname sa-as01", f"enable secret 9 {ENABLE}"]
+    assert "version 15.2" not in lines
     assert not any(line.startswith(("Building", "Current", "!")) for line in lines)
     assert "end" not in lines
     assert lines[-3:] == ["ip ssh version 2", "line vty 0 4", " login local"]

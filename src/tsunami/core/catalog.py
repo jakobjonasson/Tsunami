@@ -316,6 +316,7 @@ def parse_custom_models(raw: Any, builtin: Catalog | None = None) -> CustomModel
 
 _custom_cache: dict[str, tuple[bytes, CustomModels]] = {}
 _custom_lock = threading.Lock()
+_MAX_CUSTOM_CACHE = 64
 
 
 def load_custom_models(root: Path | str) -> CustomModels:
@@ -328,7 +329,7 @@ def load_custom_models(root: Path | str) -> CustomModels:
         return CustomModels((), ())
     except OSError as exc:
         return CustomModels((), (CustomProblem(None, f"cannot be read ({type(exc).__name__})"),))
-    key = str(path)
+    key = str(path.resolve())
     with _custom_lock:
         hit = _custom_cache.get(key)
         if hit is not None and hit[0] == data:
@@ -341,6 +342,8 @@ def load_custom_models(root: Path | str) -> CustomModels:
     else:
         found = parse_custom_models(raw)
     with _custom_lock:
+        if len(_custom_cache) >= _MAX_CUSTOM_CACHE and key not in _custom_cache:
+            _custom_cache.pop(next(iter(_custom_cache)))
         _custom_cache[key] = (data, found)
     return found
 

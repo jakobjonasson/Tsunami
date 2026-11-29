@@ -24,6 +24,7 @@ from tsunami.core.diff import diff_config
 from tsunami.core.errordetect import find_error
 from tsunami.core.events import DeviceLog, DeviceStatusChanged, Event
 from tsunami.core.facts import Facts, facts_commands, parse_facts
+from tsunami.core.issues import TsunamiError
 from tsunami.core.models.common import PLATFORM_FAMILY, Platform
 from tsunami.core.models.inventory import Device
 from tsunami.core.models.jobs import DeviceStatus
@@ -301,7 +302,7 @@ class DevicePipeline:
                     DeviceStatus.FAILED,
                     f"rollback copy not possible: {redact_exception(exc, ctx.redactor)}",
                 ) from None
-        owns = [o for s in ctx.play.steps if s.owns for o in s.owns]
+        owns = [o for s in rendering.steps if not s.skipped and s.owns for o in s.owns]
         family = PLATFORM_FAMILY[rendering.platform]
         result = diff_config(
             rendering.masked_lines(), running, family, owns=owns, redactor=ctx.redactor
@@ -368,16 +369,41 @@ class DevicePipeline:
                 f"rollback preparation failed: {redact_exception(exc, ctx.redactor)}",
             ) from None
 
-        failure = self.send_steps(rendering, family)
+        try:
+            failure = self.send_steps(rendering, family)
+            if failure is None:
+                failure = self.post_checks(rendering)
+        except Exception as exc:  # noqa: BLE001 - transport/render error triggers rollback
+            failure = f"apply failed: {redact_exception(exc, ctx.redactor)}"
         if failure is None:
-            failure = self.post_checks(rendering)
-        if failure is None:
+            confirmed = False
             try:
                 strategy.confirm(session, self.prepared)
+                confirmed = True
                 if settings.save:
-                    session.send_exec("write memory", read_timeout=settings.command_timeout * 2)
+                    saved = session.send_exec(
+                        "write memory",
+                        expect_prompt=r"\[confirm\]",
+                        answer="",
+                        read_timeout=settings.command_timeout * 2,
+                    )
+                    save_err = find_error(saved.output, family, self.benign(family))
+                    if save_err:
+                        raise TsunamiError(f"write memory: {save_err}")
             except Exception as exc:  # noqa: BLE001 - reported, then rolled back below
                 failure = f"confirm/save failed: {redact_exception(exc, ctx.redactor)}"
+                if confirmed and self.prepared.mode == RollbackMode.REVERT_TIMER:
+                    # Revert timer was already disarmed by confirm(); do not invoke timer revert.
+                    warning = self.clean_up(strategy)
+                    msg = f"{failure}; {warning}" if warning else failure
+                    self.status(
+                        DeviceStatus.FAILED,
+                        msg,
+                        finished_at=_now(),
+                        backup_path=backup_path,
+                        error_redacted=ctx.redactor.text(msg),
+                    )
+                    return DeviceStatus.FAILED
             else:
                 warning = self.clean_up(strategy)
                 extra = {"error_redacted": ctx.redactor.text(warning)} if warning else {}
@@ -418,9 +444,11 @@ class DevicePipeline:
                 self.log(f"exec: {step.lines[0]}\n{result.output}")
                 if error:
                     self.ctx.history.update_device(
-                        ctx.job_id, self.label, failed_line=step.lines[0]
+                        ctx.job_id, self.label, failed_line=ctx.redactor.text(step.lines[0])
                     )
                     return f"step {step.index + 1}: {error}"
+                continue
+            if not step.lines:
                 continue
             command = self.prepared.config_mode_command if first_config and self.prepared else None
             first_config = False
@@ -453,6 +481,14 @@ class DevicePipeline:
         cancelled = failure == "cancelled"
         final = DeviceStatus.CANCELLED if cancelled else DeviceStatus.FAILED
         if not self.changed or self.prepared is None or self.prepared.mode == RollbackMode.NONE:
+            if not self.changed and self.prepared is not None:
+                if self.prepared.mode == RollbackMode.REVERT_TIMER and session is not None:
+                    try:
+                        strategy.confirm(session, self.prepared)
+                    except Exception:  # noqa: BLE001, S110 - best-effort timer cancel
+                        pass
+                if self.prepared.mode != RollbackMode.NONE:
+                    self.clean_up(strategy)
             self.status(
                 final,
                 failure,

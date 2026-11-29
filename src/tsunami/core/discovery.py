@@ -589,6 +589,8 @@ class Discovery:
         self.command_timeout = command_timeout
         self.allow_new_host_key = allow_new_host_key
         login_values = [login.password, login.enable or ""]
+        if jump is not None:
+            login_values += [jump.credential.password, jump.credential.enable or ""]
         self.redactor = redactor.with_values(login_values) if redactor else Redactor(login_values)
         self.paths = paths
         self.keep = keep
@@ -947,10 +949,13 @@ class Discovery:
 
     def _known(self, neighbor: Neighbor) -> bool:
         slug, address = neighbor.slug, neighbor.address
-        return bool(
-            (slug and (slug in self._names or slug in self._claimed))
-            or (address and (address in self._hosts or address in self._claimed))
-        )
+        if address and (address in self._hosts or address in self._claimed):
+            return True
+        if slug and not address:
+            return slug in self._names or slug in self._claimed
+        if slug and address and self._names.get(slug) == address:
+            return True
+        return False
 
     def _follow(self, item: _Item, seen_from: str, neighbors: Sequence[Neighbor]) -> list[_Item]:
         queued: list[_Item] = []
@@ -1032,15 +1037,18 @@ def _merge(neighbors: Sequence[Neighbor]) -> list[Neighbor]:
     order: list[str] = []
     for n in neighbors:
         key = n.slug or n.address or f"{n.protocol}:{n.local_port}"
+        if key in merged and merged[key].address and n.address and merged[key].address != n.address:
+            key = f"{key}@{n.address}"
         if key not in merged:
             merged[key] = n
             order.append(key)
             continue
         first = merged[key]
+        desc = n.description if len(n.description) > len(first.description) else first.description
         merged[key] = replace(
             first,
             address=first.address or n.address,
-            description=first.description or n.description,
+            description=desc,
             capabilities=first.capabilities | n.capabilities,
         )
     return [merged[k] for k in order]

@@ -85,7 +85,15 @@ def collect_prompts(
         if device is not None and (dev := cust.device(device)) is not None:
             platform = dev.platform
         elif "platform" in play.vars:
-            platform = Platform(play.vars["platform"])
+            try:
+                platform = Platform(play.vars["platform"])
+            except ValueError:
+                platform = None
+        elif "platform" in values:
+            try:
+                platform = Platform(values["platform"])
+            except ValueError:
+                platform = None
         else:
             model = next(
                 (

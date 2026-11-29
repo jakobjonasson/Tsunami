@@ -130,11 +130,11 @@ def _run(args: argparse.Namespace) -> int:
             return True
         return input(f"Continue past canary {device}? [y/N] ").strip().lower().startswith("y")
 
-    secrets = KeyringSecretStore(
-        index_path=paths.settings / "credential-index.json", cipher=_unlock(paths)
-    )
-    bootstrap.migrate_credentials(secrets)
     try:
+        secrets = KeyringSecretStore(
+            index_path=paths.settings / "credential-index.json", cipher=_unlock(paths)
+        )
+        bootstrap.migrate_credentials(secrets)
         runner = Runner(
             workspace,
             transport=DeviceTransport(paths, settings),
@@ -163,7 +163,7 @@ def _run(args: argparse.Namespace) -> int:
         history.close()
     if job.summary.get("error"):
         print(f"tsunami run: {job.summary['error']}", file=sys.stderr)
-    return 0 if job.status == JobStatus.COMPLETED else 1
+    return 0 if job.status in (JobStatus.COMPLETED, JobStatus.NO_CHANGES) else 1
 
 
 def _init(path: Path, name: str | None) -> int:

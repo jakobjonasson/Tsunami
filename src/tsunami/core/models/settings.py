@@ -20,6 +20,7 @@ from pydantic import AfterValidator, Field, ValidationError
 
 from tsunami.core.issues import TsunamiError
 from tsunami.core.models.common import PlatformFamily, StrictModel
+from tsunami.core.paths import atomic_replace
 from tsunami.core.platforms.base import LineRule
 
 
@@ -85,7 +86,7 @@ def save_settings(settings: AppSettings, path: Path) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(settings.model_dump_json(indent=2) + "\n")
-        os.replace(tmp, path)
+        atomic_replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise

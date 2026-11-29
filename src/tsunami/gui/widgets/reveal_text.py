@@ -67,6 +67,7 @@ class RevealTextView(MaskedTextView):
     def clear(self) -> None:
         """Empty the view; nothing is left to reveal."""
         self.hide_value()
+        self._confirmed_at = None
         self._spans, self._revealer = [], None
         super().clear()
 
@@ -95,6 +96,11 @@ class RevealTextView(MaskedTextView):
         """Start a reveal of span: ask for the password if due, else show the value. True
         if the value is now showing."""
         if self._revealer is None:
+            return False
+        is_unlocked = getattr(self._revealer, "is_unlocked", None)
+        if callable(is_unlocked) and not is_unlocked():
+            self._confirmed_at = None
+            QToolTip.showText(QCursor.pos(), "Tsunami is locked; unlock it before revealing.")
             return False
         now = self.clock()
         if self._confirmed_at is None or now - self._confirmed_at > CONFIRM_SECONDS:
@@ -174,6 +180,10 @@ class _BaseRevealer:
 
     def __init__(self, ctx: Any, *, customer: str, device: str | None, context: str) -> None:
         self.ctx, self.customer, self.device, self.context = ctx, customer, device, context
+
+    def is_unlocked(self) -> bool:
+        lock = getattr(self.ctx, "lock", None)
+        return bool(lock is not None and lock.unlocked)
 
     def confirm(self, parent: QWidget, span: MaskSpan) -> bool:
         lock = getattr(self.ctx, "lock", None)

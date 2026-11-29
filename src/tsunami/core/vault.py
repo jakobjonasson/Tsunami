@@ -27,6 +27,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 from tsunami.core.issues import TsunamiError
+from tsunami.core.paths import atomic_replace
 
 TOKEN_PREFIX = "tv1:"  # an encrypted value in Credential Manager
 MIN_PASSWORD_LENGTH = 8
@@ -120,7 +121,10 @@ class Vault:
             raise VaultError("no Tsunami password is set yet") from None
         except (OSError, ValueError, KeyError, TypeError):
             raise VaultError(f"{self.path.name} is damaged; reset the Tsunami password") from None
-        cipher = Cipher(_derive(password, salt, n, r, p))
+        try:
+            cipher = Cipher(_derive(password, salt, n, r, p))
+        except (ValueError, OverflowError, MemoryError):
+            raise VaultError(f"{self.path.name} is damaged; reset the Tsunami password") from None
         try:
             ok = cipher.decrypt("vault", check) == _CHECK.hex()
         except VaultError:
@@ -140,7 +144,7 @@ class Vault:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 json.dump(payload, handle, indent=2)
-            os.replace(tmp, self.path)
+            atomic_replace(tmp, self.path)
         except BaseException:
             Path(tmp).unlink(missing_ok=True)
             raise

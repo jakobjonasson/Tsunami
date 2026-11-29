@@ -66,6 +66,7 @@ from tsunami.core.models.policy import TIERS, has_control_chars
 from tsunami.core.models.proposals import ProposalStatus
 from tsunami.core.operations import SHOW_MODE, OperationLog, connect_status
 from tsunami.core.pathguard import MAX_DRAFT_BYTES, resolve_draft_write, resolve_read
+from tsunami.core.paths import atomic_replace
 from tsunami.core.policy import PolicyError, check_show_command, validate_allowlist_request
 from tsunami.core.redact import redact_exception, supplied_values
 from tsunami.core.render.environment import TemplateError, compile_template, make_environment
@@ -226,6 +227,13 @@ class Tools:
                     continue
                 if play is not None and play.customer in policy.customers_blocked:
                     continue
+                if play is None:
+                    try:
+                        raw_customer = _yaml_customer((ws.root / path).read_text("utf-8-sig"))
+                    except OSError:
+                        raw_customer = None
+                    if raw_customer in policy.customers_blocked:
+                        continue
                 if customer and (play is None or play.customer != customer):
                     continue
                 if type and (play is None or play.type != type):
@@ -266,14 +274,15 @@ class Tools:
                 self.app.visible_customer(policy, ws, customer)
             files = sorted((ws.root / "snippets").rglob("*.j2"))
             names = sorted({f.stem for f in files})
-            if customer and platform:
-                plat = _platform(platform)
+            plat = _platform(platform) if platform else None
+            if customer and plat is not None:
                 found = []
                 for name in names:
                     hit = find_snippet(ws.root, name, customer=customer, platform=plat)
                     if hit is not None:
                         found.append({"name": name, "path": hit.as_posix(), "level": _level(hit)})
                 return {"snippets": found}
+            family = PLATFORM_FAMILY[plat] if plat is not None else None
             listing = []
             for f in files:
                 rel = f.relative_to(ws.root)
@@ -282,6 +291,14 @@ class Tools:
                     or (customer and rel.parts[2] != customer)
                 ):
                     continue
+                if plat is not None:
+                    if rel.parts[1] == "platform" and rel.parts[2] != str(plat):
+                        continue
+                    if rel.parts[1] == "common" and rel.parts[2] != str(family):
+                        continue
+                    if rel.parts[1] == "customers" and len(rel.parts) > 3:
+                        if rel.parts[3] != str(family):
+                            continue
                 listing.append({"name": f.stem, "path": rel.as_posix(), "level": _level(rel)})
             return {"snippets": listing}
 
@@ -343,7 +360,9 @@ class Tools:
             else:
                 text, rel = content, Path("drafts/plays/push/unsaved.yml")
             self._check_play_customer(policy, ws, text)
-            issues = validate_play_text(ws, text, rel, self.app.secrets)
+            issues = validate_play_text(
+                ws, text, rel, self.app.secrets, settings=self.app.settings()
+            )
             return _issues_result(issues)
 
         args = {"path": path, "content": _short(content)}
@@ -375,6 +394,7 @@ class Tools:
                     rel,
                     device=device,
                     prompts=answers,
+                    settings=self.app.settings(),
                     customer=customer,
                     secrets=self.app.secrets,
                 )
@@ -447,11 +467,16 @@ class Tools:
         def run(policy):
             ws = self.app.workspace()
             target = resolve_draft_write(ws.root, path)
+            rel = Path(_rel(ws.root, target))
+            if rel.parts[:3] == ("drafts", "snippets", "customers") and len(rel.parts) >= 4:
+                self.app.visible_customer(policy, ws, rel.parts[3])
             if not target.is_file():
                 raise ToolRefused(f"no draft at {path}")
+            if rel.parts[:2] == ("drafts", "plays"):
+                self._check_play_customer(policy, ws, _read_text(target))
             target.unlink()
-            self.app.history.forget_mcp_draft(_rel(ws.root, target))
-            return {"path": _rel(ws.root, target), "deleted": True}
+            self.app.history.forget_mcp_draft(rel.as_posix())
+            return {"path": rel.as_posix(), "deleted": True}
 
         return self.app.call("delete_draft", 0, {"path": path}, run)
 
@@ -512,6 +537,8 @@ class Tools:
             values = {} if vars is None else vars
             if not isinstance(values, dict):
                 raise ToolRefused("vars must be a mapping of variable names to values")
+            if "jump_host" in values:
+                raise ToolRefused("jump_host cannot be set in add_site; configure it in the GUI")
             _refuse_secret_vars(values)
             try:
                 editor.create_site(customer, site, vars_text=_yaml_text(values))
@@ -566,22 +593,21 @@ class Tools:
             # create_roles: custom roles the rows name are created first, so the rows
             # validate, and removed again if no row that uses them is imported.
             new_roles = _new_roles(devices, ws) if create_roles else []
-            for role in new_roles:
-                try:
-                    editor.create_role(role)
-                except TsunamiError as exc:
-                    raise ToolRefused(str(exc)) from None
+            created_roles: list[str] = []
             try:
+                for role in new_roles:
+                    editor.create_role(role)
+                    created_roles.append(role)
                 plan = _device_plan(ws.root, cust, devices, bool(create_sites))
                 summary = apply_import(ws.root, customer, plan, editor=editor)
             except (TsunamiError, ToolRefused) as exc:
-                _remove_roles(ws.root, new_roles)
+                _remove_roles(ws.root, created_roles)
                 if isinstance(exc, ToolRefused):
                     raise
                 raise ToolRefused(str(exc)) from None
             used = {r.fields.get("role") for r in plan.rows if r.importable}
-            _remove_roles(ws.root, [r for r in new_roles if r not in used])
-            new_roles = [r for r in new_roles if r in used]
+            _remove_roles(ws.root, [r for r in created_roles if r not in used])
+            new_roles = [r for r in created_roles if r in used]
             for row in plan.rows:
                 if row.importable:
                     self.app.history.record_mcp_device(
@@ -647,8 +673,12 @@ class Tools:
         def run(policy):
             ws = self.app.workspace()
             editor = self._inventory_editor(policy, ws)
-            if examples is not None and not isinstance(examples, list):
-                raise ToolRefused("examples must be a list of model numbers")
+            if examples is not None and (
+                not isinstance(examples, list)
+                or len(examples) > 20
+                or any(not isinstance(e, str) or len(e) > 100 for e in examples)
+            ):
+                raise ToolRefused("examples must be a list of at most 20 short model numbers")
             fields = {
                 "id": id,
                 "label": label,
@@ -704,11 +734,17 @@ class Tools:
                     "too many inventory proposals are waiting for approval; ask the user to "
                     "review them in Tsunami (Approvals)"
                 )
-            # A login a proposal sets (the device's or its jump host's) must be one this
-            # customer logs in with: never another customer's, never a push-only login.
-            logins = customer_logins(cust) | jump_logins(cust)
+            # A login a proposal sets must belong to this customer: device credentials never
+            # accept jump-only logins (which would promote them into login()).
+            device_logins = customer_logins(cust)
+            all_jump_logins = device_logins | jump_logins(cust)
             try:
-                stored = build_changes(editor.read_devices(customer), changes, logins=logins)
+                stored = build_changes(
+                    editor.read_devices(customer),
+                    changes,
+                    logins=device_logins,
+                    jump_logins=all_jump_logins,
+                )
                 check_applies(ws.root, customer, stored)
             except TsunamiError as exc:
                 raise ToolRefused(str(exc)) from None
@@ -951,7 +987,7 @@ class Tools:
                 self._cancels.pop(job_id, None)
 
         thread = threading.Thread(target=run_all, name=f"mcp-{job_id[:8]}", daemon=True)
-        self.app.threads.append(thread)
+        self.app.add_thread(thread)
         thread.start()
 
     def get_job(
@@ -981,6 +1017,10 @@ class Tools:
                 raise ToolRefused("devices must be a list of device names")
             if isinstance(wait_seconds, bool) or not isinstance(wait_seconds, int | float):
                 raise ToolRefused("wait_seconds must be a number of seconds")
+            if since is not None and (
+                not isinstance(since, str) or not re.fullmatch(r"[0-9a-f]{16}", since)
+            ):
+                raise ToolRefused("since must be a 16-character state token from get_job")
             wait = max(0.0, min(float(wait_seconds), MAX_WAIT_SECONDS))
             job = self._visible_job(policy, job_id)
             rows = self.app.history.devices(job_id)
@@ -1028,7 +1068,11 @@ class Tools:
             "devices": devices,
             "detail": detail,
             "wait_seconds": wait_seconds,
-            "since": since,
+            "since": (
+                since
+                if since is None or (isinstance(since, str) and len(since) <= 32)
+                else _short(str(since))
+            ),
         }
         return self.app.call("get_job", 1, args, run, known=self._job_supplied(job_id))
 
@@ -1225,11 +1269,11 @@ class Tools:
                 raise ToolRefused("only jobs requested over MCP can be cancelled here")
             event = self._cancels.get(job_id)
             if current.status in (JobStatus.PENDING, JobStatus.AWAITING_APPROVAL):
-                if event is not None:
-                    event.set()
-                self.app.history.set_job_status(job_id, JobStatus.CANCELLED)
-                self.app.history.cancel_ready_devices(job_id)
-                return {"job_id": job_id, "status": "cancelled"}
+                if self.app.history.cancel_pending_job(job_id):
+                    if event is not None:
+                        event.set()
+                    return {"job_id": job_id, "status": "cancelled"}
+                current = self._visible_job(policy, job_id)
             if current.status == JobStatus.RUNNING and event is not None:
                 event.set()
                 return {
@@ -1272,13 +1316,14 @@ class Tools:
                     f"{len(devices)}: pass targets to choose some, and run it again for the rest"
                 )
             answers = self._without_passwords(entry, prompts)
-            job_id = self._create_job(entry.path, play.customer, str(mode), answers, None, targets)
+            names = [d.name for d in devices]
+            job_id = self._create_job(entry.path, play.customer, str(mode), answers, None, names)
             self._background(
                 RunRequest(
                     entry.path,
                     mode,
                     prompts=answers,
-                    limit=targets,
+                    limit=names,
                     actor=Actor.MCP,
                     job_id=job_id,
                     allow_new_host_key=policy.trust_new_host_keys,
@@ -1287,7 +1332,7 @@ class Tools:
                     customer=entry.play.customer,
                 )
             )
-            return {"job_id": job_id, "status": "running", "devices": [d.name for d in devices]}
+            return {"job_id": job_id, "status": "running", "devices": names}
 
         args = {
             "path": path,
@@ -1397,7 +1442,7 @@ class Tools:
                 self._cancels.pop(request.job_id, None)
 
         thread = threading.Thread(target=work, name=f"mcp-{request.job_id[:8]}", daemon=True)
-        self.app.threads.append(thread)
+        self.app.add_thread(thread)
         thread.start()
 
     def _mcp_added(self, cust) -> frozenset[str]:
@@ -1568,6 +1613,8 @@ def _show_parts(policy: Any, dev: Any, command: str) -> tuple[str, Any]:
     try:
         normalized = check_show_command(policy, PLATFORM_FAMILY[dev.platform], command)
         parts = split_command(normalized)
+        if parts.modifier is not None and parts.modifier != "count" and parts.pattern is None:
+            raise FilterError(f"'| {parts.modifier}' needs a pattern")
         if parts.pattern is not None:
             compile_pattern(parts.pattern)
     except (PolicyError, FilterError) as exc:
@@ -1720,9 +1767,9 @@ def _device_plan(root: Path, cust: Any, devices: list[Any], create_sites: bool) 
     mapping = ColumnMapping(columns={f: f for f in IMPORT_FIELDS})
     # known_logins=None: MCP never probes Credential Manager, not even for names.
     plan = preview(root, cust.slug, table, mapping, known_logins=None, create_sites=create_sites)
-    # The logins this customer logs in with (its jump host's too); never push_logins,
-    # which Tsunami does not log in with.
-    allowed = customer_logins(cust) | jump_logins(cust)
+    # Only device logins this customer uses (never jump_logins, which must not be promoted
+    # into pushable customer logins, and never push_logins).
+    allowed = customer_logins(cust)
     checked: list[RowResult] = []
     for row in plan.rows:
         login = row.fields.get("credential")
@@ -1739,11 +1786,15 @@ def _device_plan(root: Path, cust: Any, devices: list[Any], create_sites: bool) 
     return ImportPlan(cust.slug, checked, [s for s in plan.new_sites if s in needed])
 
 
+_CUSTOMER_LINE_RE = re.compile(r"^\s*customer\s*:\s*['\"]?([a-z0-9-]+)['\"]?", re.M)
+
+
 def _yaml_customer(text: str) -> str | None:
     try:
         data = load_yaml_text(text, Path("x.yml")).data
     except YamlLoadError:
-        return None
+        match = _CUSTOMER_LINE_RE.search(text)
+        return match.group(1) if match else None
     customer = data.get("customer") if isinstance(data, dict) else None
     return customer if isinstance(customer, str) else None
 
@@ -1786,7 +1837,7 @@ def _atomic_write(target: Path, content: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(content)
-        os.replace(tmp, target)
+        atomic_replace(tmp, target)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise

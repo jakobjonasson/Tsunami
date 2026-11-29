@@ -33,7 +33,15 @@ NOT_RETRIED = frozenset(
         DeviceStatus.SKIPPED_PRECHECK,
     }
 )
-_ACTIVE = frozenset({JobStatus.PENDING, JobStatus.RUNNING, JobStatus.AWAITING_APPROVAL})
+_ACTIVE = frozenset(
+    {
+        JobStatus.PENDING,
+        JobStatus.RUNNING,
+        JobStatus.PAUSED,
+        JobStatus.APPROVED,
+        JobStatus.AWAITING_APPROVAL,
+    }
+)
 
 
 def changed_devices(history: Any, job_id: str) -> list[str]:
@@ -72,12 +80,22 @@ def rebuild_problem(workspace: Any, job: JobRecord) -> str | None:
     return None
 
 
+def _mode_of(job: JobRecord) -> RunMode:
+    try:
+        return RunMode(job.mode)
+    except ValueError:
+        raise TsunamiError(f"job {job.id[:8]} ({job.mode}) cannot be re-run as a play") from None
+
+
 def apply_checked_request(history: Any, workspace: Any, job_id: str) -> RunRequest:
     """Apply exactly what a finished check job found, on the devices it would change."""
     job = history.get_job(job_id)
     devices = changed_devices(history, job_id)
     if not devices:
         raise TsunamiError(f"job {job_id[:8]} has nothing to apply")
+    problem = rebuild_problem(workspace, job)
+    if problem is not None:
+        raise TsunamiError(problem)
     hashes = {d.device: d.render_hash or "" for d in history.devices(job_id)}
     pinned = {name: hashes.get(name, "") for name in devices}
     if play_hash(workspace.root / Path(job.play_path)) != job.play_hash:
@@ -91,14 +109,14 @@ def retry_request(history: Any, workspace: Any, job_id: str) -> RunRequest:
     devices = retry_devices(history, job_id)
     if not devices:
         raise TsunamiError(f"job {job_id[:8]} has no devices to retry")
-    return _request(workspace, job, RunMode(job.mode), devices)
+    return _request(workspace, job, _mode_of(job), devices)
 
 
 def again_request(history: Any, workspace: Any, job_id: str) -> RunRequest:
     """The same job again on all its devices, rendered fresh."""
     job = history.get_job(job_id)
     devices = [d.device for d in history.devices(job_id)]
-    return _request(workspace, job, RunMode(job.mode), devices)
+    return _request(workspace, job, _mode_of(job), devices)
 
 
 def _request(

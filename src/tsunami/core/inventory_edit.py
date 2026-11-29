@@ -138,6 +138,8 @@ class InventoryEditor:
     # -- customers --------------------------------------------------------------------
 
     def create_customer(self, slug: str, *, name: str, credential: str, lab: bool = False):
+        if slug == "global":
+            raise InventoryEditError("customer 'global' is reserved for plays across customers")
         folder = self._customer_dir(slug, must_exist=False)
         if folder.exists():
             raise InventoryEditError(f"customer {slug!r} already exists")
@@ -224,21 +226,25 @@ class InventoryEditor:
         None to inherit the customer's, KEEP (the default) to leave it. Replacing the
         variables keeps the jump host unless the new text has its own."""
         path = self._site_path(customer, site)
-        if vars_text is not None:
-            old_jump = _load(path, CommentedMap).data.get("jump_host", KEEP)
-            text = self._checked_vars_text(vars_text, path)
-            path.write_text(text, encoding="utf-8", newline="\n")
-            if jump_host is KEEP and old_jump is not KEEP:
-                if "jump_host" not in (load_yaml_text(text, path).data or {}):
-                    jump_host = _plain(old_jump)
-        if jump_host is not KEEP:
-            self._set_site_jump(path, jump_host)
-        if set_credential:
-            self._set_site_credential(customer, site, credential or None)
+        target: Path | None = None
         if new_name and new_name != site:
             target = self._site_path(customer, new_name, must_exist=False)
             if target.exists():
                 raise InventoryEditError(f"site {new_name!r} already exists for {customer!r}")
+        if vars_text is not None:
+            old_data = _load(path, CommentedMap).data
+            has_old_jump = "jump_host" in old_data
+            old_jump = old_data.get("jump_host")
+            text = self._checked_vars_text(vars_text, path)
+            path.write_text(text, encoding="utf-8", newline="\n")
+            if jump_host is KEEP and has_old_jump:
+                if "jump_host" not in (load_yaml_text(text, path).data or {}):
+                    jump_host = DIRECT if old_jump is None else _plain(old_jump)
+        if jump_host is not KEEP:
+            self._set_site_jump(path, jump_host)
+        if set_credential:
+            self._set_site_credential(customer, site, credential or None)
+        if target is not None and new_name is not None:
             doc = self._customer_doc(customer)
             defaults = doc.data.get("site_credentials")
             if isinstance(defaults, Mapping) and site in defaults:
@@ -260,11 +266,11 @@ class InventoryEditor:
         if at_site and not delete_devices:
             names = ", ".join(str(item.get("name")) for item in at_site)
             raise InventoryEditError(f"site {site!r} still has devices: {names}")
+        self.recycle(path)
         if at_site:
             devices.data[:] = [item for item in devices.data if item.get("site") != site]
             dump_roundtrip(devices)
         self._set_site_credential(customer, site, None)
-        self.recycle(path)
 
     # -- roles --------------------------------------------------------------------------
 
@@ -473,8 +479,9 @@ class InventoryEditor:
         removed = [self._find_device(devices.data, name) for name in removals]
         for item, fields in edited:
             _set_device_fields(item, fields)
-        for item in removed:
-            devices.data.remove(item)
+        if removed:
+            removed_ids = {id(item) for item in removed}
+            devices.data[:] = [item for item in devices.data if id(item) not in removed_ids]
         self._check_devices(customer, devices.data)
         dump_roundtrip(devices)
 

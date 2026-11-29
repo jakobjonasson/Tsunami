@@ -5,6 +5,7 @@ See design.md, Execution engine: Transports.
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 from tsunami.core.models.play import ConnectionMethod
@@ -19,29 +20,36 @@ class DeviceTransport:
     def __init__(self, paths: AppPaths, settings: AppSettings | None = None) -> None:
         self.paths = paths
         self.settings = settings or AppSettings()
+        self._lock = threading.Lock()
         self._ssh: Any = None
         self._console: Any = None
 
     def open(self, target: ConnectTarget) -> Any:
         if target.method == ConnectionMethod.SSH:
-            if self._ssh is None:
-                from tsunami.core.transports.ssh import SshTransport
+            with self._lock:
+                if self._ssh is None:
+                    from tsunami.core.transports.ssh import SshTransport
 
-                self._ssh = SshTransport(
-                    self.paths,
-                    benign=self.settings.benign_messages,
-                    legacy=self.settings.ssh_legacy_algorithms,
-                )
-            return self._ssh.open(target)
+                    self._ssh = SshTransport(
+                        self.paths,
+                        benign=self.settings.benign_messages,
+                        legacy=self.settings.ssh_legacy_algorithms,
+                    )
+                ssh = self._ssh
+            return ssh.open(target)
         if target.method == ConnectionMethod.SERIAL:
-            if self._console is None:
-                from tsunami.core.transports.console import ConsoleTransport
+            with self._lock:
+                if self._console is None:
+                    from tsunami.core.transports.console import ConsoleTransport
 
-                self._console = ConsoleTransport()
-            return self._console.open(target)
+                    self._console = ConsoleTransport(benign=self.settings.benign_messages)
+                console = self._console
+            return console.open(target)
         raise ConnectError(f"no transport for method {target.method}")
 
     def close(self) -> None:
         """End of run: close jump-host connections."""
-        if self._ssh is not None:
-            self._ssh.close()
+        with self._lock:
+            ssh = self._ssh
+        if ssh is not None:
+            ssh.close()

@@ -60,6 +60,12 @@ class BlockRule:
     end: re.Pattern[str]
 
 
+PEM_BLOCK = BlockRule(
+    re.compile(r"^\s*-----BEGIN\s+[A-Z0-9 ]*(?:PRIVATE KEY|CERTIFICATE)-----\s*$"),
+    re.compile(r"^\s*-----END\s+[A-Z0-9 ]*(?:PRIVATE KEY|CERTIFICATE)-----\s*$"),
+)
+
+
 def rule(
     line: str,
     token: str | None = None,

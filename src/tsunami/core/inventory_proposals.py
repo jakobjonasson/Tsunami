@@ -83,18 +83,20 @@ def build_changes(
     raw: Any,
     *,
     logins: Collection[str] | None = None,
+    jump_logins: Collection[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Check what Claude sent against the customer's devices and return the stored form.
 
     current: the customer's devices by name (InventoryEditor.read_devices). logins: the
-    logins a device or jump host may be given (the customer's own); None refuses any
-    login change. Raises InventoryEditError with a message safe to hand back to Claude.
+    logins a device may be given (the customer's own); jump_logins: the logins a jump host
+    may use (defaults to logins). None refuses any login change.
     """
     if not isinstance(raw, list) or not raw:
         raise InventoryEditError("changes must be a non-empty list")
     if len(raw) > MAX_CHANGES:
         raise InventoryEditError(f"at most {MAX_CHANGES} devices per proposal")
     allowed = frozenset(logins or ())
+    allowed_jump = allowed if jump_logins is None else frozenset(jump_logins)
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
     for number, item in enumerate(raw, start=1):
@@ -123,7 +125,7 @@ def build_changes(
             raise InventoryEditError(f"{where}: nothing to change for {name!r}")
         changed: dict[str, Any] = {}
         for field, value in wanted.items():
-            value = _checked(where, field, value, allowed)
+            value = _checked(where, field, value, allowed, allowed_jump)
             if value == before[field]:
                 raise InventoryEditError(
                     f"{where}: {name!r} already has {field} {_shown(display(field, value))}"
@@ -133,7 +135,13 @@ def build_changes(
     return out
 
 
-def _checked(where: str, field: str, value: Any, logins: frozenset[str]) -> Any:
+def _checked(
+    where: str,
+    field: str,
+    value: Any,
+    logins: frozenset[str],
+    jump_logins: frozenset[str],
+) -> Any:
     """One proposed value in its stored form, or InventoryEditError."""
     if value is None and field in OPTIONAL:
         return {} if field == "vars" else None
@@ -159,7 +167,7 @@ def _checked(where: str, field: str, value: Any, logins: frozenset[str]) -> Any:
             raise InventoryEditError(f"{where}: jump_host has unknown field(s) {', '.join(extra)}")
         host = _text(where, "jump_host.host", value.get("host"))
         login = _text(where, "jump_host.credential", value.get("credential"))
-        if login not in logins:
+        if login not in jump_logins:
             raise InventoryEditError(_login_refusal(where, "jump_host.credential", login))
         port = _number(where, "jump_host.port", value.get("port", 22), 1, 65535)
         return {"host": host, "port": port, "credential": login}

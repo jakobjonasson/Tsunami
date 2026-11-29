@@ -14,6 +14,7 @@ import difflib
 import hashlib
 import os
 import re
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -151,7 +152,12 @@ def promote(
     source, target, _ = _resolve_plan(root, draft_path)
     if not source.is_file():
         raise TsunamiError(f"draft not found: {Path(draft_path).name}")
-    if expected_digest is not None and draft_digest(root, draft_path) != expected_digest:
+    try:
+        data = source.read_bytes()
+    except OSError as exc:
+        raise TsunamiError(f"cannot read the draft {source.name}: {exc.strerror}") from None
+    actual_digest = hashlib.sha256(data).hexdigest()
+    if expected_digest is not None and actual_digest != expected_digest:
         raise TsunamiError(
             f"the draft {source.name} changed since it was opened; review it again before "
             "promoting it"
@@ -159,22 +165,36 @@ def promote(
     if target.exists() and not overwrite:
         raise TsunamiError(f"the live file already exists: {target.name}")
     target.parent.mkdir(parents=True, exist_ok=True)
-    for attempt in range(max(1, attempts)):
-        try:
-            os.replace(source, target)
-            return target
-        except PermissionError as exc:
-            if attempt + 1 >= attempts:
+    # Write the verified bytes to a sibling temp file, then atomically replace target so
+    # a concurrent write_draft cannot swap source during Windows PermissionError retries.
+    fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        for attempt in range(max(1, attempts)):
+            try:
+                os.replace(tmp, target)
+                break
+            except PermissionError as exc:
+                if attempt + 1 >= attempts:
+                    raise TsunamiError(
+                        f"could not replace {target.name}: {exc.strerror or exc}. Another program "
+                        "may have it open, or it is read-only; close it and promote again"
+                    ) from None
+                time.sleep(0.1)
+            except OSError as exc:
                 raise TsunamiError(
-                    f"could not replace {target.name}: {exc.strerror or exc}. Another program "
-                    "may have it open, or it is read-only; close it and promote again"
+                    f"could not move the draft to {target.name}: {exc.strerror or exc}"
                 ) from None
-            time.sleep(0.1)
-        except OSError as exc:
-            raise TsunamiError(
-                f"could not move the draft to {target.name}: {exc.strerror or exc}"
-            ) from None
-    return target  # pragma: no cover - the loop returns or raises
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    try:
+        if source.is_file() and hashlib.sha256(source.read_bytes()).hexdigest() == actual_digest:
+            source.unlink()
+    except OSError:
+        pass  # live file is already updated; leave source cleanup best-effort
+    return target
 
 
 def delete(root: Path, draft_path: Path) -> None:

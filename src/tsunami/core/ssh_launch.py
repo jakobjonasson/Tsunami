@@ -29,7 +29,7 @@ _CREATE_NEW_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0x00000010)
 # command is one string that its own shell parses, so anything outside a plain hostname,
 # address or login name is refused rather than quoted.
 _HOST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
-_USER = re.compile(r"^[A-Za-z0-9._-]+(@[A-Za-z0-9._-]+)?$")
+_USER = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._-]*(@[A-Za-z0-9._-]+)?$")
 
 
 class SshLaunchError(TsunamiError):
@@ -76,11 +76,11 @@ def find_openssh(
 def ssh_target(host: str, username: str | None) -> str:
     """`user@host`, or just `host` without a username. Raises SshLaunchError if either part
     could not be passed safely."""
-    if not _HOST.match(host or ""):
+    if not _HOST.fullmatch(host or ""):
         raise SshLaunchError(f"cannot open SSH: {host!r} is not a plain host name or address")
     if not username:
         return host
-    if not _USER.match(username):
+    if not _USER.fullmatch(username):
         raise SshLaunchError("cannot open SSH: the login name has characters that are not allowed")
     return f"{username}@{host}"
 
@@ -96,7 +96,7 @@ def build_command(
     """The argv that opens an interactive session. MobaXterm when given, else OpenSSH.
 
     Never takes a password, and nothing secret can appear in the result."""
-    if not isinstance(port, int) or not 0 < port < 65536:
+    if isinstance(port, bool) or not isinstance(port, int) or not 0 < port < 65536:
         raise SshLaunchError(f"cannot open SSH: {port!r} is not a port number")
     target = ssh_target(host, username)
     if mobaxterm is not None:

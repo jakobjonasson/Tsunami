@@ -22,7 +22,9 @@ See design.md, Backups; Secrets and credentials: Redactor.
 from __future__ import annotations
 
 import difflib
+import os
 import re
+import tempfile
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -32,7 +34,7 @@ from pathlib import Path
 from tsunami.core.configtree import is_header_line
 from tsunami.core.issues import TsunamiError
 from tsunami.core.models.common import PlatformFamily, require_slug
-from tsunami.core.paths import AppPaths
+from tsunami.core.paths import AppPaths, atomic_replace
 from tsunami.core.platforms import get_driver
 from tsunami.core.redact import Redactor
 
@@ -103,7 +105,14 @@ def write_backup(
     while path.exists():  # two backups in one second: never overwrite, take the next
         taken += timedelta(seconds=1)
         path = folder / f"{taken.strftime(_STAMP_FORMAT)}_{tag}.cfg"
-    path.write_text(running, encoding="utf-8", newline="\n")
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(running)
+        atomic_replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
     prune(folder, keep)
     return path
 

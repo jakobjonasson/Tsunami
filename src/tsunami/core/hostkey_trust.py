@@ -95,95 +95,110 @@ def trust_host_keys(
     cancel = cancel or threading.Event()
     store = HostKeyStore(paths.known_hosts_file(customer))
     jumps = jumps or {}
-    by_jump: dict[tuple[str, int] | None, list[DeviceAddress]] = {}
-    targets: dict[tuple[str, int], JumpTarget] = {}
+    by_jump: dict[tuple[str, int, str, str] | None, list[DeviceAddress]] = {}
+    targets: dict[tuple[str, int, str, str], JumpTarget] = {}
     for device in devices:
         chosen = jumps.get(device.name, jump)
-        key = (str(chosen.host), chosen.port) if chosen is not None else None
+        key = (
+            (
+                str(chosen.host),
+                chosen.port,
+                chosen.credential.username,
+                chosen.credential.password,
+            )
+            if chosen is not None
+            else None
+        )
         if chosen is not None:
             targets.setdefault(key, chosen)  # type: ignore[arg-type]
         by_jump.setdefault(key, []).append(device)
 
-    connections: dict[tuple[str, int] | None, Any] = {None: None}
+    connections: dict[tuple[str, int, str, str] | None, Any] = {None: None}
     jump_rows: list[KeyProbe] = []
     failed: dict[str, KeyProbe] = {}
     multiple = len(targets) > 1
     if targets:
         from tsunami.core.transports.ssh import JumpConnection
-    for key, target_jump in targets.items():
-        target = ConnectTarget(
-            customer=customer,
-            device=f"jump host {target_jump.host}",
-            host=target_jump.host,
-            port=target_jump.port,
-            platform=_ANY_PLATFORM,
-            method=_SSH,
-            jump=target_jump,
-            connect_timeout=connect_timeout,
-            allow_new_host_key=True,  # the person started this from the GUI
-        )
-        make = jump_factory or (
-            lambda t, s: JumpConnection(t, s, max_channels=workers, probe=probe, legacy=legacy)
-        )
-        name = f"{JUMP_HOST} {key[0]}:{key[1]}" if multiple else JUMP_HOST
-        had_key = bool(store.known_keys(target_jump.host, target_jump.port))
-        try:
-            connections[key] = make(target, store)
-        except ConnectError as exc:
-            detail = str(exc)
-            row = KeyProbe(
-                name, target_jump.host, target_jump.port, Outcome.UNREACHABLE, detail=detail
-            )
-            if isinstance(exc, HostKeyMismatchError):
-                # Probe the jump host itself so its changed key can be accepted like a
-                # device's; until then nothing behind it can be reached.
-                address = DeviceAddress(name, target_jump.host, target_jump.port)
-                probed = _probe_one(store, address, None, connect_timeout, legacy, probe)
-                if probed.outcome == Outcome.CHANGED:
-                    row = probed
-                    detail = "the jump host's key changed; accept it, then start again"
-            jump_rows.append(row)
-            for d in by_jump[key]:
-                failed[d.name] = KeyProbe(
-                    d.name, d.host, d.port, Outcome.UNREACHABLE, detail=detail
-                )
-        else:
-            # The connection checked the jump host's key against the file (trust on first
-            # use), so it is on file now: new unless it was there before.
-            on_file = store.known_keys(target_jump.host, target_jump.port)
-            jump_rows.append(
-                KeyProbe(
-                    name,
-                    target_jump.host,
-                    target_jump.port,
-                    Outcome.KNOWN if had_key else Outcome.RECORDED,
-                    fingerprint=fingerprint(next(iter(on_file.values()))) if on_file else None,
-                    detail=f"jump host for {len(by_jump[key])} device(s)",
-                )
-            )
-    jump_of = {d.name: key for key, group in by_jump.items() for d in group}
-
-    def one(device: DeviceAddress) -> KeyProbe:
-        if device.name in failed:
-            return failed[device.name]
-        if cancel.is_set():
-            result = KeyProbe(device.name, device.host, device.port, Outcome.CANCELLED)
-        else:
-            result = _probe_one(
-                store, device, connections[jump_of[device.name]], connect_timeout, legacy, probe
-            )
-        return result
-
-    def reported(device: DeviceAddress) -> KeyProbe:
-        result = one(device)
-        if on_result is not None:
-            on_result(result)
-        return result
-
-    for row in jump_rows:
-        if on_result is not None:
-            on_result(row)
     try:
+        for key, target_jump in targets.items():
+            if cancel.is_set():
+                for d in by_jump[key]:
+                    failed[d.name] = KeyProbe(d.name, d.host, d.port, Outcome.CANCELLED)
+                continue
+            target = ConnectTarget(
+                customer=customer,
+                device=f"jump host {target_jump.host}",
+                host=target_jump.host,
+                port=target_jump.port,
+                platform=_ANY_PLATFORM,
+                method=_SSH,
+                jump=target_jump,
+                connect_timeout=connect_timeout,
+                allow_new_host_key=True,  # the person started this from the GUI
+            )
+            make = jump_factory or (
+                lambda t, s: JumpConnection(t, s, max_channels=workers, probe=probe, legacy=legacy)
+            )
+            name = f"{JUMP_HOST} {key[0]}:{key[1]}" if multiple else JUMP_HOST
+            had_key = bool(store.known_keys(target_jump.host, target_jump.port))
+            try:
+                connections[key] = make(target, store)
+            except ConnectError as exc:
+                detail = str(exc)
+                row = KeyProbe(
+                    name, target_jump.host, target_jump.port, Outcome.UNREACHABLE, detail=detail
+                )
+                if isinstance(exc, HostKeyMismatchError):
+                    # Probe the jump host itself so its changed key can be accepted like a
+                    # device's; until then nothing behind it can be reached.
+                    address = DeviceAddress(name, target_jump.host, target_jump.port)
+                    probed = _probe_one(store, address, None, connect_timeout, legacy, probe)
+                    if probed.outcome == Outcome.CHANGED:
+                        row = probed
+                        detail = "the jump host's key changed; accept it, then start again"
+                jump_rows.append(row)
+                for d in by_jump[key]:
+                    failed[d.name] = KeyProbe(
+                        d.name, d.host, d.port, Outcome.UNREACHABLE, detail=detail
+                    )
+            else:
+                # The connection checked the jump host's key against the file (trust on first
+                # use), so it is on file now: new unless it was there before.
+                on_file = store.known_keys(target_jump.host, target_jump.port)
+                jump_rows.append(
+                    KeyProbe(
+                        name,
+                        target_jump.host,
+                        target_jump.port,
+                        Outcome.KNOWN if had_key else Outcome.RECORDED,
+                        fingerprint=(
+                            fingerprint(next(iter(on_file.values()))) if on_file else None
+                        ),
+                        detail=f"jump host for {len(by_jump[key])} device(s)",
+                    )
+                )
+        jump_of = {d.name: key for key, group in by_jump.items() for d in group}
+
+        def one(device: DeviceAddress) -> KeyProbe:
+            if device.name in failed:
+                return failed[device.name]
+            if cancel.is_set():
+                result = KeyProbe(device.name, device.host, device.port, Outcome.CANCELLED)
+            else:
+                result = _probe_one(
+                    store, device, connections[jump_of[device.name]], connect_timeout, legacy, probe
+                )
+            return result
+
+        def reported(device: DeviceAddress) -> KeyProbe:
+            result = one(device)
+            if on_result is not None:
+                on_result(result)
+            return result
+
+        for row in jump_rows:
+            if on_result is not None:
+                on_result(row)
         with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
             return [*jump_rows, *pool.map(reported, devices)]
     finally:

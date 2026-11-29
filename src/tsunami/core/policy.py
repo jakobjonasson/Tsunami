@@ -18,6 +18,7 @@ from ruamel.yaml.comments import CommentedMap, CommentedSeq
 from tsunami.core.issues import TsunamiError
 from tsunami.core.models.common import PlatformFamily
 from tsunami.core.models.policy import FORBIDDEN_PIPES, McpPolicy, has_control_chars
+from tsunami.core.paths import atomic_replace
 from tsunami.core.yamlio import YamlLoadError, load_yaml
 
 # Output modifiers a device may know, refused after the first pipe whatever the policy.
@@ -86,7 +87,7 @@ def save_policy(policy: McpPolicy, path: Path) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             yaml.dump(data, handle)
-        os.replace(tmp, path)
+        atomic_replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
@@ -108,28 +109,27 @@ def check_show_command(policy: McpPolicy, family: PlatformFamily | str, command:
     # alternation (the pattern runs here, never on the device). A later '| word' that
     # names a modifier reads as a second pipe and is refused rather than matched.
     head, sep, tail = command.partition("|")
-    parts = [head.split()] + ([tail.split()] if sep else [])
-    pattern = " ".join(parts[1][1:]) if sep else ""
+    base = head.split()
+    mod_parts = tail.strip().split(None, 1) if sep else []
+    pattern = mod_parts[1] if len(mod_parts) > 1 else ""
     modifiers = {p.lower() for p in policy.pipes.get(fam, [])} | FORBIDDEN_PIPES | _KNOWN_PIPES
     for word in re.findall(r"\|\s+(\w+)", pattern):
         if word.lower() in modifiers:
             raise PolicyError("at most one pipe is allowed; use '|' in a pattern without spaces")
-    base = parts[0]
     if not base:
         raise PolicyError("empty command")
     allowed = [e.lower().split() for e in policy.show_allowlist.get(fam, [])]
     if not any(_tokens_start_with(base, entry) for entry in allowed):
         raise PolicyError(f"command is not on the {fam.value} show allowlist")
     normalized = " ".join(base)
-    if len(parts) == 2:
-        modifier = parts[1]
-        if not modifier:
+    if sep:
+        if not mod_parts:
             raise PolicyError("a pipe needs a modifier")
-        word = modifier[0].lower()
+        word = mod_parts[0].lower()
         permitted = {p.lower() for p in policy.pipes.get(fam, [])} - FORBIDDEN_PIPES
         if word not in permitted:
-            raise PolicyError(f"pipe modifier '{modifier[0]}' is not allowed for {fam.value}")
-        normalized += " | " + " ".join(modifier)
+            raise PolicyError(f"pipe modifier '{mod_parts[0]}' is not allowed for {fam.value}")
+        normalized += " | " + (f"{mod_parts[0]} {pattern}" if pattern else mod_parts[0])
     return normalized
 
 

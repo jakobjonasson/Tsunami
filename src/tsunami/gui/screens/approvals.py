@@ -160,6 +160,9 @@ class ApprovalCard(QWidget):
         return f"approval:{self.job_id}"
 
     def approve(self) -> None:
+        if self.ctx.workspace is None:
+            self.shell.notify("Open a workspace before approving a change request.", "error")
+            return
         job = self.job
         count = len(self.ctx.history.devices(self.job_id))
         if not _confirm(
@@ -297,6 +300,9 @@ class ProposalCard(QWidget):
         return f"approval:{self.proposal_id}"
 
     def approve(self) -> None:
+        if self.ctx.workspace is None:
+            self.shell.notify("Open a workspace before approving an inventory change.", "error")
+            return
         count = len(self.proposal.changes)
         if not _confirm(
             self,

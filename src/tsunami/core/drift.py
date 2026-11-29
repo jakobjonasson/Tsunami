@@ -189,7 +189,11 @@ class DriftCheck:
         self.connect_timeout = connect_timeout
         self.command_timeout = command_timeout
         self.allow_new_host_key = allow_new_host_key
-        values = [v for c in self.logins.values() for v in (c.password, c.enable or "")]
+        all_creds = list(self.logins.values())
+        if self.jump is not None:
+            all_creds.append(self.jump.credential)
+        all_creds.extend(j.credential for j in self.jumps.values())
+        values = [v for c in all_creds for v in (c.password, c.enable or "")]
         self.redactor = redactor.with_values(values)
         self._lock = threading.Lock()
         self.results: list[DriftResult] = []
@@ -206,16 +210,20 @@ class DriftCheck:
         beat = threading.Thread(target=self._heartbeat, args=(stop,), daemon=True)
         if self.job_id is not None:
             beat.start()
+        finished = False
         try:
             with ThreadPoolExecutor(max_workers=self.workers) as pool:
                 list(pool.map(self._check, self.devices))
+            report = DriftReport(list(self.results), self.cancel_event.is_set())
+            self._finish_job(report)
+            finished = True
+            return report
         finally:
             stop.set()
             if beat.is_alive():
                 beat.join(timeout=5)
-        report = DriftReport(list(self.results), self.cancel_event.is_set())
-        self._finish_job(report)
-        return report
+            if not finished:
+                self._finish_job(DriftReport(list(self.results), self.cancel_event.is_set()))
 
     # -- history ------------------------------------------------------------------------
 

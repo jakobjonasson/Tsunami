@@ -86,7 +86,11 @@ HEARTBEAT_SECONDS = 10.0
 KEYGEN = "crypto key generate rsa modulus 2048"
 SAVE_COMMAND = "write memory"
 
-_BANNER_RE = re.compile(r"^banner\s+\S+\s+(?P<delim>\^C|\S)(?P<rest>.*)$")
+_BANNER_RE = re.compile(
+    r"^banner\s+(?:motd|login|exec|incoming|slip-ppp)\s+(?P<delim>\^C|\S)(?P<rest>.*)$",
+    re.I,
+)
+_IOS_VERSION_RE = re.compile(r"^version\s+\d", re.I)
 _IOS_DELIMITERS = "#$%&@~*+=|"
 _CERT_RE = re.compile(r"^\s+certificate\s+(?:self-signed\s+|ca\s+)?[0-9A-Fa-f]+\s*$")
 
@@ -129,7 +133,11 @@ def plan_restore(text: str, platform: Platform) -> RestorePlan:
             continue
         if is_header_line(stripped, family) or driver.is_comment(raw):
             continue
-        if family is PlatformFamily.IOS and not indented and stripped.lower() == "end":
+        if (
+            family is PlatformFamily.IOS
+            and not indented
+            and (stripped.lower() == "end" or _IOS_VERSION_RE.match(stripped))
+        ):
             continue
         guarded = driver.guarded_config_line(stripped)
         if guarded is not None:
@@ -169,8 +177,9 @@ def _banner(lines: list[str], start: int, match: re.Match[str]) -> tuple[list[st
     if delim == "^C":  # two characters in show output; IOS reads the first as the delimiter
         body = "\n".join(block)
         free = next((c for c in _IOS_DELIMITERS if c not in body), None)
-        if free is not None:
-            block = [line.replace("^C", free) for line in block]
+        if free is None:
+            raise TsunamiError("banner body uses every safe IOS delimiter; edit it before restore")
+        block = [line.replace("^C", free) for line in block]
     return block, end
 
 
@@ -565,6 +574,8 @@ class RestoreJob:
                 return rejected
             self._log(f"Sending {len(retry)} ip ssh line(s) again, now that keys exist")
             again = session.paste_config([ConfigChunk((line,)) for line in retry])
+            if again.error is not None:
+                return rejected
             still = {line for line, _ in again.rejected}
             return [(ln, msg) for ln, msg in rejected if ln not in retry or ln in still]
         except Exception as exc:  # noqa: BLE001

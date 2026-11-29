@@ -72,7 +72,7 @@ jobs:
         run: uv run python packaging/smoke_mcp.py dist\Tsunami\tsunami-mcp.exe
 
       - name: Install Inno Setup
-        run: if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+        run: if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
 
       - name: Read version
         run: echo "VERSION=$(uv run python -c 'from tsunami import __version__; print(__version__)')" >> $env:GITHUB_ENV

@@ -17,16 +17,18 @@ from pathlib import Path
 from tsunami.core.issues import TsunamiError
 from tsunami.core.models.common import require_slug
 from tsunami.core.models.play import GLOBAL_CUSTOMER
+from tsunami.core.paths import atomic_replace
 from tsunami.core.yamlio import RoundTripDoc, YamlLoadError, dump_roundtrip, load_roundtrip
 
-_SECRET_REF = re.compile(r"""secret\(\s*(['"])(?P<customer>[a-z0-9][a-z0-9-]*)/""")
+_SECRET_REF = re.compile(r"""\bsecret\(\s*(['"])(?P<customer>[a-z0-9][a-z0-9-]*)/""")
 
 
 def copy_play(root: Path, play_path: Path | str, customer: str, name: str | None = None) -> Path:
     """Copy a live play for customer. Returns the new workspace-relative path."""
-    root = Path(root)
-    source = root / Path(play_path)
-    if not source.is_file() or Path(play_path).parts[:1] != ("plays",):
+    root_real = Path(root).resolve()
+    plays_dir = (root_real / "plays").resolve()
+    source = (root_real / Path(play_path)).resolve()
+    if not source.is_file() or not source.is_relative_to(plays_dir):
         raise TsunamiError(f"no live play at {Path(play_path).as_posix()}")
     try:
         require_slug(customer)
@@ -41,7 +43,7 @@ def copy_play(root: Path, play_path: Path | str, customer: str, name: str | None
         ) from None
     target = source.with_name(f"{stem}.yml")
     if target.exists():
-        raise TsunamiError(f"{target.relative_to(root).as_posix()} already exists")
+        raise TsunamiError(f"{target.relative_to(root_real).as_posix()} already exists")
     try:
         doc = load_roundtrip(source)
     except YamlLoadError as exc:
@@ -64,5 +66,11 @@ def copy_play(root: Path, play_path: Path | str, customer: str, name: str | None
     text = target.read_text(encoding="utf-8")
     rewritten = _SECRET_REF.sub(lambda m: f"secret({m.group(1)}", text)
     if rewritten != text:
-        target.write_text(rewritten, encoding="utf-8", newline="\n")
-    return target.relative_to(root)
+        tmp = target.with_name(f".{target.name}.tmp")
+        tmp.write_text(rewritten, encoding="utf-8", newline="\n")
+        try:
+            atomic_replace(tmp, target)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    return target.relative_to(root_real)

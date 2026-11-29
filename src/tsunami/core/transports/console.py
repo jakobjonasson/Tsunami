@@ -168,8 +168,10 @@ class ConsoleTransport:
         sleep: Callable[[float], None] = time.sleep,
         wait_timeout: float = 300.0,
         clock: Callable[[], float] = time.monotonic,
+        benign: Mapping[PlatformFamily, Sequence[str]] | None = None,
     ) -> None:
         self._extra = {PlatformFamily(k): tuple(v) for k, v in (dialogs or {}).items()}
+        self._benign = {PlatformFamily(k): tuple(v) for k, v in (benign or {}).items()}
         self._serial_factory = serial_factory or _default_serial_factory
         self._netmiko_factory = netmiko_factory or _default_netmiko_factory
         self._list_ports = list_ports or available_ports
@@ -219,7 +221,22 @@ class ConsoleTransport:
             _log(target, f"console: Netmiko's session ended with:\n{_mask(tail, cred)}")
             raise self._map_netmiko_error(exc, port) from None
         _log(target, "console: logged in")
-        return NetmikoSession(conn, family, command_timeout=target.command_timeout)
+        if family == PlatformFamily.IOS and hasattr(conn, "check_enable_mode"):
+            try:
+                if not conn.check_enable_mode():
+                    conn.enable()
+            except ValueError:
+                conn.disconnect()
+                raise AuthenticationError(f"{port}: console enable failed") from None
+            except Exception as exc:  # noqa: BLE001
+                conn.disconnect()
+                raise self._map_netmiko_error(exc, port) from None
+        return NetmikoSession(
+            conn,
+            family,
+            command_timeout=target.command_timeout,
+            benign=self._benign.get(family, ()),
+        )
 
     @staticmethod
     def _device_type(target: ConnectTarget) -> str:
@@ -266,7 +283,12 @@ class ConsoleTransport:
             while self._clock() < deadline:
                 if target.cancel is not None and target.cancel.is_set():
                     raise ConnectCancelled(f"{port}: cancelled while waiting for the console")
-                data = self._read(ser)
+                try:
+                    data = self._read(ser)
+                except Exception as exc:  # noqa: BLE001 - USB serial disconnect
+                    raise UnreachableError(
+                        f"{port}: serial read error ({type(exc).__name__})"
+                    ) from None
                 if data:
                     buf = clean_console(buf + data)[-_BUFFER_KEEP:]
                     last_activity = self._clock()
@@ -284,6 +306,12 @@ class ConsoleTransport:
                     _log(target, f"console showed: {_screen(buf[:end], 3)}")
                     try:
                         self._answer(ser, rules[i], cred, port)
+                    except ConnectError:
+                        raise
+                    except Exception as exc:  # noqa: BLE001 - USB serial disconnect
+                        raise UnreachableError(
+                            f"{port}: serial write error ({type(exc).__name__})"
+                        ) from None
                     finally:
                         if self.dialog_log:
                             _log(target, f"console: {self.dialog_log[-1]}")
@@ -301,7 +329,12 @@ class ConsoleTransport:
                     )
                 if not data:
                     if self._clock() - last_activity >= _WAKE_AFTER:
-                        ser.write(b"\r")
+                        try:
+                            ser.write(b"\r")
+                        except Exception as exc:  # noqa: BLE001 - USB serial disconnect
+                            raise UnreachableError(
+                                f"{port}: serial write error ({type(exc).__name__})"
+                            ) from None
                         last_activity = self._clock()
                     self._sleep(_POLL)
             _log(target, f"console: no prompt; the last screen was:\n{_screen(buf, _SCREEN_LINES)}")

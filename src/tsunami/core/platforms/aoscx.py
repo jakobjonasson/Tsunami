@@ -10,7 +10,7 @@ See design.md, Platform drivers.
 from __future__ import annotations
 
 from tsunami.core.models.common import PlatformFamily
-from tsunami.core.platforms.base import KEY, VALUE, PlatformDriver, rule
+from tsunami.core.platforms.base import KEY, PEM_BLOCK, VALUE, PlatformDriver, rule
 
 _PT = r"(?:plaintext|ciphertext)\s+"
 _OSPF = (
@@ -40,6 +40,7 @@ SECRET_RULES = (
 DRIVER = PlatformDriver(
     family=PlatformFamily.AOS_CX,
     secret_rules=SECRET_RULES,
+    secret_blocks=(PEM_BLOCK,),
     guarded_exec=("boot", "erase", "copy", "checkpoint rollback"),
     guarded_config=(
         "console baud-rate",

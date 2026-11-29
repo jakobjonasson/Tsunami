@@ -275,8 +275,11 @@ class BackupsTab(QWidget):
         lock = getattr(ctx, "lock", None)
         changed = getattr(lock, "lock_changed", None)
         if changed is not None:
-            changed.connect(lambda _unlocked=False: self._selection_changed())
+            changed.connect(self._on_lock_changed)
         self.refresh()
+
+    def _on_lock_changed(self, _unlocked: bool = False) -> None:
+        self._selection_changed()
 
     # -- listing -------------------------------------------------------------------------
 
@@ -545,7 +548,10 @@ class BackupViewTab(QWidget):
         lock = getattr(ctx, "lock", None)
         changed = getattr(lock, "lock_changed", None)
         if changed is not None:
-            changed.connect(lambda _unlocked=False: self.refresh())
+            changed.connect(self._on_lock_changed)
+        self.refresh()
+
+    def _on_lock_changed(self, _unlocked: bool = False) -> None:
         self.refresh()
 
     def refresh(self) -> None:

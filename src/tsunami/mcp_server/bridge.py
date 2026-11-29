@@ -22,6 +22,7 @@ import os
 import secrets
 import tempfile
 import threading
+import time
 from collections.abc import Callable
 from multiprocessing.connection import AuthenticationError, Client, Listener
 from pathlib import Path
@@ -29,7 +30,7 @@ from typing import Any
 
 from mcp.server.mcpserver.exceptions import ToolError
 
-from tsunami.core.paths import AppPaths
+from tsunami.core.paths import AppPaths, atomic_replace
 
 log = logging.getLogger(__name__)
 
@@ -101,6 +102,8 @@ class BridgeServer:
             try:
                 conn = self._listener.accept()
             except (OSError, EOFError, AuthenticationError):
+                if not self._stopped.is_set():
+                    time.sleep(0.05)  # avoid tight CPU spin on persistent accept() errors
                 continue  # a client with a stale token, or one that hung up
             if self._stopped.is_set():
                 conn.close()
@@ -117,14 +120,23 @@ class BridgeServer:
                 if not self._is_unlocked():
                     reply: dict[str, Any] = {"error": LOCKED}
                 else:
-                    reply = {"result": self._handle_call(tool, args)}
+                    result = self._handle_call(tool, args)
+                    if not self._is_unlocked():
+                        reply = {"error": LOCKED}
+                    else:
+                        reply = {"result": result}
             except ToolRefused as exc:
                 reply = {"error": str(exc)}
             except Exception:  # noqa: BLE001 - never leak internals over the pipe
                 log.exception("MCP bridge call failed")
                 reply = {"error": INTERNAL}
+            encoded = json.dumps(reply, default=str).encode("utf-8")
+            if len(encoded) > MAX_MESSAGE:
+                encoded = json.dumps(
+                    {"error": "response exceeded the 16 MiB MCP bridge message limit"}
+                ).encode("utf-8")
             try:
-                conn.send_bytes(json.dumps(reply, default=str).encode("utf-8"))
+                conn.send_bytes(encoded)
             except OSError:
                 pass  # the MCP server went away
 
@@ -142,9 +154,11 @@ class BridgeClient:
         except (OSError, ValueError, AuthenticationError, EOFError):
             raise ToolError(NOT_RUNNING) from None
         with conn:
-            conn.send_bytes(json.dumps({"tool": tool, "args": args}).encode("utf-8"))
             try:
+                conn.send_bytes(json.dumps({"tool": tool, "args": args}).encode("utf-8"))
                 reply = json.loads(conn.recv_bytes(MAX_MESSAGE))
+            except ValueError:
+                raise ToolError(INTERNAL) from None
             except (OSError, EOFError):
                 raise ToolError(NOT_RUNNING) from None  # Tsunami closed mid-call
         if "error" in reply:
@@ -159,7 +173,7 @@ def _write_private(path: Path, text: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="ascii") as handle:
             handle.write(text)
-        os.replace(tmp, path)
+        atomic_replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise

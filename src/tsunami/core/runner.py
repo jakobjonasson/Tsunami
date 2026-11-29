@@ -173,7 +173,8 @@ class Runner:
             targets = self._prepare(entry, request)
         except TsunamiError as exc:
             return self._fail_job(job_id, str(exc))
-        self.history.set_job_status(job_id, JobStatus.RUNNING, started_at=_now())
+        now = _now()
+        self.history.set_job_status(job_id, JobStatus.RUNNING, started_at=now, heartbeat_at=now)
         existing = {d.device for d in self.history.devices(job_id)}  # approved jobs have rows
         self.history.add_devices(job_id, [t.label for t in targets if t.label not in existing])
         self.on_event(
@@ -476,9 +477,18 @@ class Runner:
         status: DeviceStatus,
         results: dict[str, DeviceStatus],
     ) -> None:
+        now = _now()
         for target in targets:
-            self.history.update_device(ctx.job_id, target.label, status=status)
+            self.history.update_device(ctx.job_id, target.label, status=status, finished_at=now)
             results[target.label] = status
+            self.on_event(
+                DeviceStatusChanged(
+                    job_id=ctx.job_id,
+                    device=target.label,
+                    status=status,
+                    detail=str(status),
+                )
+            )
 
     def _render_only(self, job_id: str, entry: Any, targets: list[_Target], request) -> str:
         renderer = Renderer(self.workspace, self.app_settings, self.secrets)

@@ -128,7 +128,24 @@ _ROW_TIME = "COALESCE(d.finished_at, d.started_at, j.created_at)"
 
 
 def _dumps(value: Any) -> str:
-    return json.dumps(value, sort_keys=True)
+    return json.dumps(value, sort_keys=True, default=str)
+
+
+def _split_sql(script: str) -> list[str]:
+    """Split a migration script into complete SQL statements."""
+    out: list[str] = []
+    buf: list[str] = []
+    for line in script.splitlines():
+        buf.append(line)
+        candidate = "\n".join(buf)
+        if sqlite3.complete_statement(candidate):
+            if candidate.strip():
+                out.append(candidate.strip())
+            buf = []
+    leftover = "\n".join(buf).strip()
+    if leftover:
+        out.append(leftover)
+    return out
 
 
 def _parse_ts(value: str | None) -> datetime | None:
@@ -235,28 +252,25 @@ class History:
             if p.name.endswith(".sql")
         )
         newest = max((v for v, _ in versions), default=0)
-        has_table = self._conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_version'"
-        ).fetchone()
-        current = 0
-        if has_table:
-            row = self._conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
-            current = row[0] or 0
-        if current > newest:
-            raise TsunamiError(
-                f"history.db is schema version {current}, newer than supported ({newest})"
-            )
-        for version, path in versions:
-            if version <= current:
-                continue
-            # executescript would commit an open transaction, so each migration carries
-            # its own BEGIN/COMMIT with the version bump inside it.
-            self._conn.executescript(
-                "BEGIN IMMEDIATE;\n"
-                + path.read_text(encoding="utf-8")
-                + f"\nDELETE FROM schema_version; INSERT INTO schema_version VALUES ({version});"
-                + "\nCOMMIT;"
-            )
+        with self._tx() as conn:
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_version'"
+            ).fetchone()
+            current = 0
+            if has_table:
+                row = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
+                current = row[0] or 0
+            if current > newest:
+                raise TsunamiError(
+                    f"history.db is schema version {current}, newer than supported ({newest})"
+                )
+            for version, path in versions:
+                if version <= current:
+                    continue
+                for stmt in _split_sql(path.read_text(encoding="utf-8")):
+                    conn.execute(stmt)
+                conn.execute("DELETE FROM schema_version")
+                conn.execute("INSERT INTO schema_version VALUES (?)", (version,))
 
     # --- jobs ---
 
@@ -339,9 +353,43 @@ class History:
                     f"job {job_id} is {row['status']}, not {JobStatus.AWAITING_APPROVAL}"
                 )
             conn.execute(
-                "UPDATE jobs SET status = ?, approved_by = ?, approved_at = ? WHERE id = ?",
+                "UPDATE jobs SET status = ?, approved_by = ?, approved_at = ?, heartbeat_at = NULL"
+                " WHERE id = ?",
                 (_cell(JobStatus.APPROVED), approved_by, self._now(), job_id),
             )
+
+    def deny(self, job_id: str, *, denied_by: str) -> None:
+        now = self._now()
+        with self._tx() as conn:
+            row = conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                raise TsunamiError(f"no such job: {job_id}")
+            if row["status"] != JobStatus.AWAITING_APPROVAL:
+                raise TsunamiError(
+                    f"job {job_id} is {row['status']}, not {JobStatus.AWAITING_APPROVAL}"
+                )
+            conn.execute(
+                "UPDATE jobs SET status = ?, approved_by = ?, approved_at = ?, finished_at = ?"
+                " WHERE id = ?",
+                (_cell(JobStatus.DENIED), denied_by, now, now, job_id),
+            )
+            self._cancel_ready(conn, job_id)
+
+    def cancel_pending_job(self, job_id: str) -> bool:
+        """Atomically cancel a PENDING or AWAITING_APPROVAL job. False if status moved on."""
+        now = self._now()
+        with self._tx() as conn:
+            row = conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                raise TsunamiError(f"no such job: {job_id}")
+            if row["status"] not in (JobStatus.PENDING, JobStatus.AWAITING_APPROVAL):
+                return False
+            conn.execute(
+                "UPDATE jobs SET status = ?, finished_at = ? WHERE id = ?",
+                (_cell(JobStatus.CANCELLED), now, job_id),
+            )
+            self._cancel_ready(conn, job_id)
+            return True
 
     def heartbeat(self, job_id: str) -> None:
         self._exec("UPDATE jobs SET heartbeat_at = ? WHERE id = ?", (self._now(), job_id))
@@ -354,7 +402,8 @@ class History:
                 r["id"]
                 for r in conn.execute(
                     "SELECT id FROM jobs WHERE status = ?"
-                    " AND COALESCE(heartbeat_at, started_at, created_at) < ?",
+                    " AND MAX(COALESCE(heartbeat_at, ''), COALESCE(started_at, ''),"
+                    " COALESCE(created_at, '')) < ?",
                     (_cell(JobStatus.RUNNING), cutoff),
                 )
             ]
@@ -436,8 +485,11 @@ class History:
                 (customer, device),
             ).fetchone()
             if row is not None and row["job_id"] != job_id:
-                # A lease lives as long as its job's heartbeat does.
-                last_seen = row["heartbeat_at"] or row["started_at"] or row["acquired_at"]
+                # A lease lives as long as its job's latest activity does.
+                candidates = [
+                    ts for ts in (row["heartbeat_at"], row["started_at"], row["acquired_at"]) if ts
+                ]
+                last_seen = max(candidates) if candidates else ""
                 if last_seen >= cutoff:
                     return False
             conn.execute(

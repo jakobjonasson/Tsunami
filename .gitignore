@@ -24,6 +24,7 @@ packaging/Output/
 .idea/
 .claude/settings.local.json
 CLAUDE.md
+AGENTS.md
 .claude/worktrees/
 .scratch/
 packaging/version_info.txt

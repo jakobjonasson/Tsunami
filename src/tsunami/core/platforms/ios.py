@@ -14,6 +14,7 @@ from tsunami.core.models.common import PlatformFamily
 from tsunami.core.platforms.base import (
     KEY,
     NOT_FORM,
+    PEM_BLOCK,
     TYPE,
     BlockRule,
     PlatformDriver,
@@ -66,7 +67,7 @@ SECRET_RULES = (
     rule(_OSPF + TYPE + VALUE),
     rule(rf"^\s+neighbor\s+\S+\s+password\s+{TYPE}{VALUE}"),
     rule(rf"^\s*crypto\s+isakmp\s+key\s+{TYPE}{VALUE}"),
-    rule(rf"^\s*ntp\s+authentication-key\s+\d+\s+\S+\s+{VALUE}"),
+    rule(rf"^\s*ntp\s+authentication-key\s+\d+\s+\S+\s+{TYPE}{VALUE}"),
     rule(rf"^\s*key\s+config-key\s+password-encrypt\s+{VALUE}"),
     rule(r"^\s+ppp\s+(?:chap|pap)\b.*\bpassword\b", rf"\bpassword\s+{TYPE}{VALUE}"),
     # Catch-all: redacts, never authorizes secret() (a description saying "password x").
@@ -85,6 +86,7 @@ SECRET_BLOCKS = (
         re.compile(r"^\s+certificate\s+(?:self-signed\s+|ca\s+)?[0-9A-Fa-f]+\s*$"),
         re.compile(r"^\s+quit\s*$"),
     ),
+    PEM_BLOCK,
 )
 
 DRIVER = PlatformDriver(

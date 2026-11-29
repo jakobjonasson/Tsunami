@@ -91,8 +91,14 @@ class SecretCollector:
         It could never be materialized, and its fragments would be sent to the device.
         """
         rest = self._sentinel.sub("", text)
-        # A NUL, or its repr from | list or string(): no config line contains either.
-        return any(mark in rest for mark in ("\x00", "\\x00", self._nonce, "SECRET:"))
+        # Only check "SECRET:" when secret()/login() was actually used in this render, so
+        # literal banners/descriptions containing "SECRET:" never false-positive.
+        marks = ("\x00", "\\x00", self._nonce, "SECRET:") if self.refs else ("\x00", "\\x00")
+        return any(mark in rest for mark in marks)
+
+    def canonical(self, text: str) -> str:
+        """Replace each sentinel with a deterministic tag naming its ref (never its value)."""
+        return self._sentinel.sub(lambda m: f"<secret:{self.refs[int(m.group(1))]}>", text)
 
     def check_sink(self, line: str, driver: PlatformDriver, parent: str | None = None) -> None:
         """Every sentinel on the line must be whole and lie inside a driver sink span."""

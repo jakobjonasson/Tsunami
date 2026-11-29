@@ -10,7 +10,7 @@ See design.md, Platform drivers.
 from __future__ import annotations
 
 from tsunami.core.models.common import PlatformFamily
-from tsunami.core.platforms.base import KEY, TYPE, VALUE, PlatformDriver, rule
+from tsunami.core.platforms.base import KEY, PEM_BLOCK, TYPE, VALUE, PlatformDriver, rule
 
 _HASH = r"(?:sha1|sha256|plaintext|bcrypt)\s+"
 
@@ -51,6 +51,7 @@ REBOOT_REQUIRED = (
 DRIVER = PlatformDriver(
     family=PlatformFamily.AOS_S,
     secret_rules=SECRET_RULES,
+    secret_blocks=(PEM_BLOCK,),
     guarded_exec=("reload", "boot", "erase", "copy", "cfg-restore"),
     guarded_config=(
         "include-credentials",

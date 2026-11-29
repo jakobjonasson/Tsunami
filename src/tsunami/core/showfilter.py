@@ -19,6 +19,7 @@ from tsunami.core.issues import TsunamiError
 
 MAX_PATTERN = 200
 MAX_QUANTIFIERS = 4
+MAX_WILDCARDS = 2
 
 
 class FilterError(TsunamiError):
@@ -64,12 +65,15 @@ def _check_shape(pattern: str) -> int:
     backtrack for a very long time.
     """
     quantifiers = 0
+    wildcards = 0
+    prev_unbounded = False
     i, n = 0, len(pattern)
     while i < n:
         c = pattern[i]
         if c == "\\":
             if i + 1 < n and pattern[i + 1].isdigit():
                 raise FilterError("pipe patterns may not use backreferences")
+            prev_unbounded = False
             i += 2
             continue
         if c == "[":  # a character class: everything up to its ']' is literal
@@ -83,7 +87,17 @@ def _check_shape(pattern: str) -> int:
             i = j + 1
             if i < n and pattern[i] in "*+?":
                 quantifiers += 1
+                if pattern[i] in "*+":
+                    if prev_unbounded:
+                        raise FilterError(
+                            "pipe patterns may not place unbounded quantifiers back to back"
+                        )
+                    prev_unbounded = True
+                else:
+                    prev_unbounded = False
                 i += 1
+            else:
+                prev_unbounded = False
             continue
         if c in "{}":
             raise FilterError("pipe patterns may not use {n,m} repetition")
@@ -91,8 +105,28 @@ def _check_shape(pattern: str) -> int:
             raise FilterError("pipe patterns may not use (?...) groups")
         if c == ")" and i + 1 < n and pattern[i + 1] in "*+?":
             raise FilterError("pipe patterns may not repeat a group: (a+)+ can take forever")
+        if c == "." and i + 1 < n and pattern[i + 1] in "*+":
+            wildcards += 1
+            if prev_unbounded or wildcards > MAX_WILDCARDS:
+                raise FilterError(
+                    f"pipe patterns may use at most {MAX_WILDCARDS} '.*'/'.+' wildcards"
+                )
+            quantifiers += 1
+            prev_unbounded = True
+            i += 2
+            continue
         if c in "*+?":
             quantifiers += 1
+            if c in "*+":
+                if prev_unbounded:
+                    raise FilterError(
+                        "pipe patterns may not place unbounded quantifiers back to back"
+                    )
+                prev_unbounded = True
+            else:
+                prev_unbounded = False
+        else:
+            prev_unbounded = False
         i += 1
     return quantifiers
 
@@ -101,7 +135,7 @@ def apply_filter(output: str, command: ShowCommand) -> str:
     """The output with the command's modifier applied, as the device would."""
     if command.modifier is None:
         return output
-    lines = output.split("\n")
+    lines = [line.rstrip("\r") for line in output.split("\n")]
     if command.modifier == "count":
         regex = compile_pattern(command.pattern) if command.pattern else None
         hits = [line for line in lines if line.strip() and (regex is None or regex.search(line))]

@@ -297,6 +297,8 @@ class LockManager(QObject):
     # -- change and reset -----------------------------------------------------------------
 
     def change_password(self, parent: QWidget | None = None) -> bool:
+        if not self._unlocked and not self.unlock_interactive(parent):
+            return False
         dialog = SetPasswordDialog(parent, current=True)
         while run_dialog(dialog):
             try:
@@ -330,7 +332,11 @@ class LockManager(QObject):
         count = self.secrets.delete_everything()
         self.vault.remove()
         log.warning("Tsunami password reset; %d stored entries deleted", count)
-        return self._set_first_password(parent)
+        if not self._set_first_password(parent):
+            self.secrets.cipher = LockedCipher()
+            self._set_unlocked(False)
+            return False
+        return True
 
     # -- idle -----------------------------------------------------------------------------
 

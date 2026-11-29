@@ -19,7 +19,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QByteArray, Qt, QTimer, QUrl
+from PySide6.QtCore import QByteArray, Qt, QThreadPool, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -369,6 +369,7 @@ class MainWindow(QMainWindow):
     def close_tab(self, key: str) -> None:
         widget = self._tabs.pop(key, None)
         if widget is not None:
+            widget.close()
             self.editor.removeTab(self.editor.indexOf(widget))
             widget.deleteLater()
         self._update_editor_stack()
@@ -405,8 +406,18 @@ class MainWindow(QMainWindow):
             lambda: self._threads.remove(thread) if thread in self._threads else None
         )
         thread.finished.connect(self._refresh_jobs_label)
+        thread.finished.connect(thread.deleteLater)
         key = f"run:{id(thread)}"
-        self.open_tab(key, title, lambda: _job_view(self.ctx, self, thread=thread), "play")
+        view = self.open_tab(key, title, lambda: _job_view(self.ctx, self, thread=thread), "play")
+        # If the JobView tab is closed before canary finishes, fall back to a dialog so
+        # RunnerThread._confirm() never deadlocks waiting on _answers.get().
+        view.destroyed.connect(
+            lambda _obj=None, t=thread: (
+                t.canary_requested.connect(lambda dev, th=t: th.answer_canary(_ask_canary(dev)))
+                if t in self._threads and t.isRunning()
+                else None
+            )
+        )
         thread.start()
         self._refresh_jobs_label()
         return thread
@@ -414,10 +425,17 @@ class MainWindow(QMainWindow):
     def open_job(self, job_id: str) -> None:
         running = next((t for t in self._threads if t.job_id == job_id), None)
         if running is not None:
-            for key, widget in self._tabs.items():
-                if key == f"run:{id(running)}":
-                    self.editor.setCurrentWidget(widget)
-                    return
+            key = f"run:{id(running)}"
+            if key in self._tabs:
+                self.editor.setCurrentWidget(self._tabs[key])
+                return
+            self.open_tab(
+                key,
+                f"Job {job_id[:8]}",
+                lambda: _job_view(self.ctx, self, thread=running),
+                "play",
+            )
+            return
         self.open_tab(
             f"job:{job_id}",
             f"Job {job_id[:8]}",
@@ -759,7 +777,11 @@ class MainWindow(QMainWindow):
         for view_id, page in self._views.items():
             if page is current:
                 settings.setValue("window/view", view_id)
+        for key in list(self._tabs):
+            self.close_tab(key)
         self.poller.stop()
+        self.tray.hide()
+        QThreadPool.globalInstance().waitForDone(5000)
         super().closeEvent(event)
 
 

@@ -61,6 +61,8 @@ import logging
 import os
 import re
 import sys
+import tempfile
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -71,7 +73,18 @@ import keyring.errors
 
 from tsunami.core.issues import TsunamiError
 from tsunami.core.models.common import require_slug
+from tsunami.core.paths import atomic_replace
 from tsunami.core.vault import TOKEN_PREFIX, LockedCipher, VaultLocked
+
+
+class SecretNotFoundError(TsunamiError):
+    """A credential or secret entry is absent from the store."""
+
+
+def _check_single_line(value: str, label: str) -> None:
+    if any(ch in value for ch in ("\r", "\n", "\x00")):
+        raise TsunamiError(f"{label} may not contain line breaks or NUL characters")
+
 
 log = logging.getLogger(__name__)
 
@@ -255,10 +268,21 @@ class KeyringSecretStore:
         self._service = service
         self._index_path = index_path
         self._enumerator = enumerator  # test seam: replaces CredEnumerate
+        self._lock = threading.RLock()
         # vault.Cipher while unlocked, vault.LockedCipher while locked; None stores plain
         # values (no Tsunami password set: tests, and stores from before the vault).
-        self.cipher = cipher
+        self._cipher = cipher
         self._known: set[str] | None = None  # names at the last check_missing()
+
+    @property
+    def cipher(self) -> Any:
+        with self._lock:
+            return self._cipher
+
+    @cipher.setter
+    def cipher(self, value: Any) -> None:
+        with self._lock:
+            self._cipher = value
 
     def __repr__(self) -> str:
         return f"KeyringSecretStore(service={self._service!r})"
@@ -279,6 +303,10 @@ class KeyringSecretStore:
             raise TsunamiError(f"stored credential {name!r} is malformed") from None
 
     def set_login(self, name: str, credential: LoginCredential) -> None:
+        _check_single_line(credential.username, "login username")
+        _check_single_line(credential.password, "login password")
+        if credential.enable is not None:
+            _check_single_line(credential.enable, "login enable password")
         payload: dict[str, str] = {
             "username": credential.username,
             "password": credential.password,
@@ -314,6 +342,8 @@ class KeyringSecretStore:
         return SecretFields.decode(raw)
 
     def set_secret(self, customer: str, name: str, value: str) -> None:
+        if "\x00" in value:
+            raise TsunamiError("secret value may not contain NUL characters")
         if value.startswith(FIELDS_PREFIX):
             raise TsunamiError("a secret value cannot start with " + FIELDS_PREFIX)
         self._set(self._secret_key(customer, name), value, f"secret {customer}/{name}")
@@ -334,54 +364,59 @@ class KeyringSecretStore:
 
     def secret_values(self, customer: str) -> list[str]:
         """Every secret value in the customer's namespace, for the exact-value redactor."""
-        values = []
-        for name in self.list_secrets(customer):
-            try:
-                values += self.get_secret_fields(customer, name).secret_values()
-            except VaultLocked:
-                raise  # never redact with a silently shorter list
-            except TsunamiError:
-                continue  # removed between listing and reading
-        return values
+        with self._lock:
+            values = []
+            for name in self.list_secrets(customer):
+                try:
+                    values += self.get_secret_fields(customer, name).secret_values()
+                except SecretNotFoundError:
+                    continue  # removed between listing and reading
+            return values
 
     def all_secret_values(self) -> list[str]:
         """Every stored secret and login password or enable, across all customers.
 
         For redaction that cannot be tied to one customer: MCP results and audit rows.
         Login usernames are left out, as everywhere (design.md, Redaction).
+        Fails closed on vault/backend errors so redaction never proceeds with a shorter list.
         """
-        values: list[str] = []
-        for key in self._usernames():
-            try:
-                if key.startswith(_CRED_PREFIX):
-                    login = self.get_login(key[len(_CRED_PREFIX) :])
-                    values += [v for v in (login.password, login.enable) if v]
-                elif key.startswith(_SECRET_PREFIX):
-                    values += SecretFields.decode(self._get(key, "secret")).secret_values()
-            except VaultLocked:
-                raise  # never redact with a silently empty list
-            except TsunamiError:
-                continue  # removed between listing and reading, or malformed
-        return values
+        with self._lock:
+            values: list[str] = []
+            for key in self._usernames():
+                try:
+                    if key.startswith(_CRED_PREFIX):
+                        login = self.get_login(key[len(_CRED_PREFIX) :])
+                        values += [v for v in (login.password, login.enable) if v]
+                    elif key.startswith(_SECRET_PREFIX):
+                        values += SecretFields.decode(self._get(key, "secret")).secret_values()
+                except SecretNotFoundError:
+                    continue  # removed between listing and reading
+            return values
 
     def rekey(self, cipher: Any) -> int:
         """Re-store every entry under a new cipher: first-time encryption of plain values,
         or a password change. Everything is read before anything is written."""
-        keys = self._usernames()
-        plain = {key: self._get(key, key) for key in keys}
-        stored = {key: keyring.get_password(self._entry(key), key) for key in keys}
-        previous, self.cipher = self.cipher, cipher
-        try:
-            for key, value in plain.items():
-                self._set(key, value, key)
-        except BaseException:
-            # Put every entry back as it was, so the old password still opens all of them.
-            for key, raw in stored.items():
-                if raw is not None:
-                    self._write(key, raw)
-            self.cipher = previous
-            raise
-        return len(plain)
+        with self._lock:
+            keys = self._usernames()
+            plain = {key: self._get(key, key) for key in keys}
+            stored = {key: keyring.get_password(self._entry(key), key) for key in keys}
+            previous, self._cipher = self._cipher, cipher
+            try:
+                for key, value in plain.items():
+                    self._set(key, value, key)
+            except BaseException:
+                # Put every entry back as it was, so the old password still opens all of them.
+                try:
+                    for key, raw in stored.items():
+                        if raw is not None:
+                            try:
+                                self._write(key, raw)
+                            except Exception:  # noqa: BLE001 - continue restoring other entries
+                                log.warning("rekey rollback failed for %s", key, exc_info=True)
+                finally:
+                    self._cipher = previous
+                raise
+            return len(plain)
 
     def delete_everything(self) -> int:
         """Remove every Tsunami entry: the reset after a forgotten Tsunami password."""
@@ -470,55 +505,60 @@ class KeyringSecretStore:
         return f"{_SECRET_PREFIX}{require_slug(customer)}/{require_slug(name)}"
 
     def _get(self, key: str, label: str, *, missing: str | None = None) -> str:
-        try:
-            value = keyring.get_password(self._entry(key), key)
-        except Exception as exc:  # noqa: BLE001
-            raise self._backend_error("reading", label, exc) from None
-        if value is None:
-            if missing is not None:  # a template secret: say where it is added
-                raise TsunamiError(missing_secret_message(missing, key.rsplit("/", 1)[-1]))
-            raise TsunamiError(
-                f"{label} is not in Credential Manager; add it in Tsunami's Credentials view"
-            )
-        if self.cipher is not None:
-            if value.startswith(TOKEN_PREFIX):
-                return self.cipher.decrypt(key, value)
-            if isinstance(self.cipher, LockedCipher):
-                raise VaultLocked
-        elif value.startswith(TOKEN_PREFIX):
-            raise VaultLocked  # encrypted, and no key in this process
-        return value  # stored before the Tsunami password was set; rekey encrypts it
+        with self._lock:
+            try:
+                value = keyring.get_password(self._entry(key), key)
+            except Exception as exc:  # noqa: BLE001
+                raise self._backend_error("reading", label, exc) from None
+            if value is None:
+                if missing is not None:  # a template secret: say where it is added
+                    raise SecretNotFoundError(
+                        missing_secret_message(missing, key.rsplit("/", 1)[-1])
+                    )
+                raise SecretNotFoundError(
+                    f"{label} is not in Credential Manager; add it in Tsunami's Credentials view"
+                )
+            if self._cipher is not None:
+                if value.startswith(TOKEN_PREFIX):
+                    return self._cipher.decrypt(key, value)
+                if isinstance(self._cipher, LockedCipher):
+                    raise VaultLocked
+            elif value.startswith(TOKEN_PREFIX):
+                raise VaultLocked  # encrypted, and no key in this process
+            return value  # stored before the Tsunami password was set; rekey encrypts it
 
     def _set(self, key: str, value: str, label: str) -> None:
-        if self.cipher is not None:
-            value = self.cipher.encrypt(key, value)
-        size = _stored_size(value)
-        if size > MAX_VALUE_BYTES:
-            raise TsunamiError(
-                f"value for {label} is {size} bytes as stored (UTF-16), "
-                f"over the Credential Manager limit of {MAX_VALUE_BYTES}"
-            )
-        try:
-            self._write(key, value)
-        except Exception as exc:  # noqa: BLE001
-            raise self._backend_error("writing", label, exc) from None
-        self._index_add(key)
-        if self._known is not None:
-            self._known.add(key)
-        log.info("credential store: wrote %s (%s, from %s)", key, self._service, _caller())
+        with self._lock:
+            if self._cipher is not None:
+                value = self._cipher.encrypt(key, value)
+            size = _stored_size(value)
+            if size > MAX_VALUE_BYTES:
+                raise TsunamiError(
+                    f"value for {label} is {size} bytes as stored (UTF-16), "
+                    f"over the Credential Manager limit of {MAX_VALUE_BYTES}"
+                )
+            try:
+                self._write(key, value)
+            except Exception as exc:  # noqa: BLE001
+                raise self._backend_error("writing", label, exc) from None
+            self._index_add(key)
+            if self._known is not None:
+                self._known.add(key)
+            log.info("credential store: wrote %s (%s, from %s)", key, self._service, _caller())
 
     def _delete(self, key: str, label: str) -> None:
-        log.info("credential store: deleting %s (%s, from %s)", key, self._service, _caller())
-        if self._known is not None:
-            self._known.discard(key)
-        try:
-            keyring.delete_password(self._entry(key), key)
-        except keyring.errors.PasswordDeleteError:
+        with self._lock:
+            log.info("credential store: deleting %s (%s, from %s)", key, self._service, _caller())
+            if self._known is not None:
+                self._known.discard(key)
+            try:
+                keyring.delete_password(self._entry(key), key)
+            except keyring.errors.PasswordDeleteError:
+                self._index_remove(key)
+                raise SecretNotFoundError(f"{label} is not in Credential Manager") from None
+            except Exception as exc:  # noqa: BLE001
+                raise self._backend_error("deleting", label, exc) from None
             self._index_remove(key)
-            raise TsunamiError(f"{label} is not in Credential Manager") from None
-        except Exception as exc:  # noqa: BLE001
-            raise self._backend_error("deleting", label, exc) from None
-        self._index_remove(key)
 
     @staticmethod
     def _backend_error(action: str, label: str, exc: Exception) -> TsunamiError:
@@ -557,9 +597,14 @@ class KeyringSecretStore:
     def _index_write(self, names: list[str]) -> None:
         assert self._index_path is not None
         self._index_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._index_path.with_name(self._index_path.name + ".tmp")
-        tmp.write_text(json.dumps(sorted(set(names)), indent=2), encoding="utf-8")
-        os.replace(tmp, self._index_path)
+        fd, tmp = tempfile.mkstemp(prefix=f".{self._index_path.name}.", dir=self._index_path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(sorted(set(names)), handle, indent=2)
+            atomic_replace(tmp, self._index_path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
 
     def _index_add(self, key: str) -> None:
         if self._use_index():

@@ -25,12 +25,13 @@ from tsunami.core.workspace import Workspace, load_workspace
 
 
 class _LoadSignals(QObject):
-    done = Signal(object, object)  # (Path, Workspace | Exception)
+    done = Signal(int, object, object)  # (generation, Path, Workspace | Exception)
 
 
 class _LoadTask(QRunnable):
-    def __init__(self, path: Path, signals: _LoadSignals) -> None:
+    def __init__(self, generation: int, path: Path, signals: _LoadSignals) -> None:
         super().__init__()
+        self.generation = generation
         self.path = path
         self.signals = signals
 
@@ -39,7 +40,7 @@ class _LoadTask(QRunnable):
             result: Any = load_workspace(self.path)
         except Exception as exc:  # noqa: BLE001 - reported to the UI
             result = exc
-        self.signals.done.emit(self.path, result)
+        self.signals.done.emit(self.generation, self.path, result)
 
 
 class AppContext(QObject):
@@ -74,6 +75,7 @@ class AppContext(QObject):
         self.lock: Any = None  # gui.lock.LockManager, set by app.main after unlocking
         self._transport_factory = transport_factory
         self.qsettings = qsettings or QSettings("Tsunami", "Tsunami")
+        self._load_gen = 0
         self._load_signals = _LoadSignals()
         self._load_signals.done.connect(self._loaded)
         self.reload_requested.connect(lambda: self.reload_workspace())
@@ -82,21 +84,25 @@ class AppContext(QObject):
 
     def open_workspace(self, path: Path | str, *, block: bool = False) -> None:
         path = Path(path)
+        self._load_gen += 1
+        gen = self._load_gen
         self.workspace_loading.emit(True)
         if block:
             try:
                 result: Any = load_workspace(path)
             except Exception as exc:  # noqa: BLE001
                 result = exc
-            self._loaded(path, result)
+            self._loaded(gen, path, result)
             return
-        QThreadPool.globalInstance().start(_LoadTask(path, self._load_signals))
+        QThreadPool.globalInstance().start(_LoadTask(gen, path, self._load_signals))
 
     def reload_workspace(self, *, block: bool = False) -> None:
         if self.workspace_path is not None:
             self.open_workspace(self.workspace_path, block=block)
 
-    def _loaded(self, path: Path, result: Any) -> None:
+    def _loaded(self, generation: int, path: Path, result: Any) -> None:
+        if generation != self._load_gen:
+            return  # a newer load superseded this one
         self.workspace_loading.emit(False)
         if isinstance(result, Exception):
             self.last_error = f"{type(result).__name__}: {result}"

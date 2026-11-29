@@ -14,16 +14,20 @@ from PySide6.QtCore import QObject, QTimer, Signal
 
 from tsunami.core.models.jobs import JobStatus
 from tsunami.core.models.proposals import ProposalStatus
+from tsunami.core.policy import PolicyError, load_policy
 
 log = logging.getLogger(__name__)
 POLL_MS = 2000
+DEFAULT_EXPIRY_MINUTES = 60
 
 
 class ApprovalsPoller(QObject):
     pending_changed = Signal(int)
     new_request = Signal(str)  # job id
 
-    def __init__(self, ctx: Any, *, expiry_minutes: int = 60, interval_ms: int = POLL_MS) -> None:
+    def __init__(
+        self, ctx: Any, *, expiry_minutes: int | None = None, interval_ms: int = POLL_MS
+    ) -> None:
         super().__init__()
         self.ctx = ctx
         self.expiry_minutes = expiry_minutes
@@ -32,6 +36,14 @@ class ApprovalsPoller(QObject):
         self._timer = QTimer(self)
         self._timer.setInterval(interval_ms)
         self._timer.timeout.connect(self.poll)
+
+    def _expiry_minutes(self) -> int:
+        if self.expiry_minutes is not None:
+            return self.expiry_minutes
+        try:
+            return load_policy(self.ctx.paths.policy_file).approval_expiry_minutes
+        except (PolicyError, OSError, AttributeError):
+            return DEFAULT_EXPIRY_MINUTES
 
     def start(self) -> None:
         self.poll()
@@ -42,11 +54,10 @@ class ApprovalsPoller(QObject):
 
     def poll(self) -> None:
         history = self.ctx.history
+        expiry = self._expiry_minutes()
         try:
-            changed = bool(history.expire_approvals(older_than_minutes=self.expiry_minutes))
-            changed |= bool(
-                history.expire_inventory_proposals(older_than_minutes=self.expiry_minutes)
-            )
+            changed = bool(history.expire_approvals(older_than_minutes=expiry))
+            changed |= bool(history.expire_inventory_proposals(older_than_minutes=expiry))
             changed |= bool(history.mark_interrupted())
             # Run requests and inventory proposals wait in the same list.
             pending = [

@@ -31,11 +31,22 @@ def _family(family: PlatformFamily | str) -> PlatformFamily:
         return PLATFORM_FAMILY[Platform(family)]
 
 
+_LEADING_FLAGS = re.compile(r"^\(\?([aiLmsux]+)\)")
+
+
+def _scoped_benign(pattern: str) -> str:
+    """Convert leading global inline flags like (?i)foo to scoped (?i:foo)."""
+    match = _LEADING_FLAGS.match(pattern)
+    if match:
+        return f"(?{match.group(1)}:{pattern[match.end() :]})"
+    return f"(?:{pattern})"
+
+
 def _benign_guard(benign: Sequence[str]) -> str:
     """Lookahead (placed after leading whitespace) that rejects whole benign lines."""
     if not benign:
         return ""
-    alt = "|".join(f"(?:{b})" for b in benign)
+    alt = "|".join(_scoped_benign(b) for b in benign)
     return rf"(?!(?:{alt})[ \t]*\r?$)"
 
 

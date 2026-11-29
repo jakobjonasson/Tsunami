@@ -26,6 +26,7 @@ from ruamel.yaml.error import MarkedYAMLError, YAMLError
 from ruamel.yaml.util import load_yaml_guess_indent
 
 from tsunami.core.issues import Issue, Severity, TsunamiError
+from tsunami.core.paths import atomic_replace
 
 Loc = tuple[str | int, ...]
 
@@ -83,7 +84,18 @@ class YamlLoadError(TsunamiError):
 
 def load_yaml(path: Path) -> YamlDoc:
     # utf-8-sig: PowerShell and Notepad may write a byte-order mark.
-    return load_yaml_text(Path(path).read_text(encoding="utf-8-sig"), path)
+    p = Path(path)
+    try:
+        text = p.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        raise YamlLoadError(
+            Issue(Severity.ERROR, "yaml.encoding", "file is not valid UTF-8", p, None)
+        ) from None
+    except OSError as exc:
+        raise YamlLoadError(
+            Issue(Severity.ERROR, "yaml.io", f"cannot read file ({type(exc).__name__})", p, None)
+        ) from None
+    return load_yaml_text(text, p)
 
 
 def load_yaml_text(text: str, path: Path) -> YamlDoc:
@@ -185,12 +197,29 @@ class RoundTripDoc:
 
 def load_roundtrip(path: Path) -> RoundTripDoc:
     path = Path(path)
-    text = path.read_text(encoding="utf-8-sig")
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError:
+        raise YamlLoadError(
+            Issue(Severity.ERROR, "yaml.encoding", "file is not valid UTF-8", path, None)
+        ) from None
+    except OSError as exc:
+        raise YamlLoadError(
+            Issue(Severity.ERROR, "yaml.io", f"cannot read file ({type(exc).__name__})", path, None)
+        ) from None
     try:
         data, indent, offset = load_yaml_guess_indent(text)
+    except DuplicateKeyError as exc:
+        match = _DUPLICATE_KEY_RE.search(exc.problem or "")
+        key = f" {match.group(1)!r}" if match else ""
+        raise YamlLoadError(
+            _issue("yaml.duplicate_key", f"duplicate key{key}", path, exc)
+        ) from None
     except MarkedYAMLError as exc:
         message = exc.problem or "invalid YAML"
         raise YamlLoadError(_issue("yaml.syntax", message, path, exc)) from None
+    except YAMLError as exc:
+        raise YamlLoadError(Issue(Severity.ERROR, "yaml.syntax", str(exc), path, None)) from None
     # ruamel's guess is the sequence indent (dash to content). In the usual
     # `key:\n  - item` style the mapping indent equals the dash offset; a top-level
     # list (`- name: x`) has offset 0 and maps at the sequence indent.
@@ -221,7 +250,7 @@ def dump_roundtrip(doc: RoundTripDoc) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             yaml.dump(doc.data, handle)
-        os.replace(tmp, doc.path)
+        atomic_replace(tmp, doc.path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise

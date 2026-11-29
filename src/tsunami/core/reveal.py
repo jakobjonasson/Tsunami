@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from tsunami.core.backups import BackupError, _checked
+from tsunami.core.backups import MAX_BACKUP_BYTES, BackupError, _checked
 from tsunami.core.issues import TsunamiError
 from tsunami.core.render.secret_refs import (
     LOGIN_PREFIX,
@@ -73,6 +73,8 @@ def preview_value(secrets: Any, ref: str, typed: Mapping[str, Any]) -> str:
         return str(value)
     if ref.startswith(LOGIN_PREFIX):
         name, field = ref[len(LOGIN_PREFIX) :].split("/", 1)
+        if field not in ("password", "enable"):
+            raise TsunamiError(f"unsupported login field {field!r}")
         value = getattr(secrets.get_login(name), field)
         if not value:
             raise TsunamiError(f"login {name!r} has no {field} value")
@@ -114,9 +116,16 @@ def backup_value(path: Path | str, root: Path | None, shown_line: str, ref: str)
 
     The redacted line's text around the tokens must match the raw line exactly, so a
     token is only ever matched to the value at its own place on its own line."""
-    number, token = (int(part) for part in ref.split(":", 1))
+    try:
+        number, token = (int(part) for part in ref.split(":", 1))
+    except ValueError:
+        raise TsunamiError("invalid backup reveal reference") from None
+    if number < 0 or token < 0:
+        raise TsunamiError("invalid backup reveal reference")
     resolved = _checked(path, root)
     try:
+        if resolved.stat().st_size > MAX_BACKUP_BYTES:
+            raise BackupError(f"backup file exceeds the {MAX_BACKUP_BYTES} byte limit")
         raw_lines = resolved.read_text(encoding="utf-8", errors="replace").split("\n")
     except OSError as exc:
         raise BackupError(f"cannot read the backup: {exc.strerror or 'I/O error'}") from None

@@ -130,9 +130,10 @@ class McpApp:
         full = redactor = Redactor()
         try:
             secrets = self.secret_values()
-            full = Redactor(secrets)
+            extra = self.settings().extra_rules()
+            full = Redactor(secrets, extra_rules=extra)
             supplied = supplied_values(args) | supplied_values(list(known))
-            redactor = Redactor(v for v in secrets if v not in supplied)
+            redactor = Redactor((v for v in secrets if v not in supplied), extra_rules=extra)
             policy = self.policy()
             if not policy.enabled:
                 raise ToolRefused("MCP access is turned off in Tsunami Settings")
@@ -185,7 +186,16 @@ class McpApp:
 
     def full_redactor(self) -> Redactor:
         """Every stored secret, with no exception for values the caller supplied."""
-        return Redactor(self.secret_values())
+        return Redactor(self.secret_values(), extra_rules=self.settings().extra_rules())
+
+    def prune_threads(self) -> None:
+        with self._lock:
+            self.threads[:] = [t for t in self.threads if t.is_alive()]
+
+    def add_thread(self, thread: threading.Thread) -> None:
+        with self._lock:
+            self.threads[:] = [t for t in self.threads if t.is_alive()]
+            self.threads.append(thread)
 
     def _audit(
         self,

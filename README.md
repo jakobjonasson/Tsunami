@@ -8,7 +8,7 @@ Claude can investigate the network and draft changes through a local MCP server,
 
 **Try it:** download the Windows installer from [Releases](https://github.com/jakobjonasson/Tsunami/releases/latest). It runs on Windows 10 and 11; builds are not code-signed yet, so SmartScreen asks once. Tsunami is free software under the [GNU GPL v3](LICENSE).
 
-**Status:** Feature-complete for v1 and confirmed working on real devices for every platform (table below). About 3,000 unit and 300 GUI tests run in CI, plus a frozen-build check. Restore from backup (0.7.0) is tested against simulated devices only so far. Open items are listed under "Open items" in [docs/implementation-plan.md](docs/implementation-plan.md), and the spec is [docs/design.md](docs/design.md).
+**Status:** Feature-complete for v1 and confirmed working on real devices for every platform (table below). Unit tests, offscreen GUI tests, lint checks, and a frozen-build smoke check run in CI on every push. Restore from backup is currently tested against simulated devices only. Open items are tracked in [docs/implementation-plan.md](docs/implementation-plan.md), and the architecture spec is in [docs/design.md](docs/design.md).
 
 ## Tested platforms
 | Platform | Tested on | Status |

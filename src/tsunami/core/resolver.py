@@ -101,7 +101,7 @@ def _merge(
     prefix: Path_,
 ) -> None:
     for key, value in incoming.items():
-        path = (*prefix, key)
+        path = (*prefix, str(key))
         if isinstance(value, Mapping) and isinstance(target.get(key), dict):
             provenance[path] = source  # most recent contributor to a merged dict
             _merge(target[key], provenance, value, source, path)

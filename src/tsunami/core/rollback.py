@@ -83,6 +83,12 @@ class RollbackStrategy:
         raise NotImplementedError
 
 
+_DEFAULT_FAIL_ON = (
+    r"^\s*%|Error|Invalid input|Incomplete input"
+    r"|Cannot execute command|does not exist|doesn't exist"
+)
+
+
 def _run(
     session: Session,
     command: str,
@@ -90,7 +96,7 @@ def _run(
     prompt: str | None = None,
     answer: str | None = None,
     timeout: float | None = None,
-    fail_on: str = r"^\s*%|Error|Invalid input",
+    fail_on: str = _DEFAULT_FAIL_ON,
 ) -> str:
     output = session.send_exec(command, expect_prompt=prompt, answer=answer, read_timeout=timeout)
     if re.search(fail_on, output.output, re.M):
@@ -98,7 +104,7 @@ def _run(
     return output.output
 
 
-def device_error(output: str, fail_on: str = r"^\s*%|Error|Invalid input") -> str:
+def device_error(output: str, fail_on: str = _DEFAULT_FAIL_ON) -> str:
     """The device's own error text from command output: the lines that match fail_on,
     else the last line that is not a prompt. Never just the prompt."""
     lines = [line.strip() for line in output.splitlines() if line.strip()]
@@ -261,6 +267,7 @@ class AosSRollback(RollbackStrategy):
             return
         if prepared.mode == RollbackMode.REVERT_TIMER:
             _run(session, f'no job "{self.job}"')
+            _run(session, f'no alias "{self.alias}"')
         _run(
             session,
             f"cfg-restore flash {prepared.name}",

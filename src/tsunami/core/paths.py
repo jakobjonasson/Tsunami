@@ -7,6 +7,7 @@ MCP server can start with an undefined cwd. Tests point both variables at temp d
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,6 +16,18 @@ from tsunami.core.issues import TsunamiError
 from tsunami.core.models.common import require_slug
 
 APP_DIR_NAME = "Tsunami"
+
+
+def atomic_replace(src: Path | str, dst: Path | str, *, attempts: int = 10) -> None:
+    """os.replace with a brief retry on Windows PermissionError (antivirus, indexer, readers)."""
+    for attempt in range(max(1, attempts)):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(0.05)
 
 
 @dataclass(frozen=True)
@@ -58,7 +71,7 @@ class AppPaths:
         return self.machine / "logs"
 
     def session_log_dir(self, job_id: str) -> Path:
-        return self.logs_dir / "sessions" / job_id
+        return self.logs_dir / "sessions" / require_slug(job_id)
 
     @property
     def settings_file(self) -> Path:

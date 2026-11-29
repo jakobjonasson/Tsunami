@@ -195,7 +195,16 @@ class SshTransport:
                 legacy=self.legacy,
             )
             store.check(target.host, target.port, key, allow_new=target.allow_new_host_key)
-            conn = self._login(target, family, store, opener() if jump is not None else None)
+            sock = opener() if jump is not None else None
+            try:
+                conn = self._login(target, family, store, sock)
+            except BaseException:
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:  # noqa: BLE001, S110
+                        pass
+                raise
         except BaseException:
             if jump is not None:
                 jump.release()
@@ -224,11 +233,24 @@ class SshTransport:
 
     def _jump(self, target: ConnectTarget, store: HostKeyStore) -> Any:
         assert target.jump is not None
-        key = (target.customer, target.jump.host, target.jump.port)
+        cred = target.jump.credential
+        key = (target.customer, target.jump.host, target.jump.port, cred.username, cred.password)
         with self._lock:
-            if key not in self._jumps:
-                self._jumps[key] = self._jump_factory(target, store)
-            return self._jumps[key]
+            existing = self._jumps.get(key)
+            if existing is not None:
+                client = getattr(existing, "_client", None)
+                transport = client.get_transport() if client is not None else None
+                if transport is not None and not transport.is_active():
+                    try:
+                        existing.close()
+                    except Exception:  # noqa: BLE001, S110
+                        pass
+                    self._jumps.pop(key, None)
+                    existing = None
+            if existing is None:
+                existing = self._jump_factory(target, store)
+                self._jumps[key] = existing
+            return existing
 
     def _login(
         self, target: ConnectTarget, family: PlatformFamily, store: HostKeyStore, sock: Any
@@ -278,6 +300,8 @@ class SshTransport:
             return conn
         except NetmikoAuthenticationException:
             raise AuthenticationError(f"{target.device}: login failed") from None
+        except ValueError:
+            raise AuthenticationError(f"{target.device}: login or enable failed") from None
         except NetmikoTimeoutException:
             raise UnreachableError(f"{target.device}: connection timed out") from None
         except paramiko.BadHostKeyException:
@@ -290,16 +314,25 @@ class SshTransport:
     @staticmethod
     def _check_privilege(session: NetmikoSession, family: PlatformFamily, target) -> None:
         conn = session.conn
-        if family == PlatformFamily.AOS_CX:
-            # Administrators land at #; anything else cannot configure the switch.
-            if not conn.find_prompt().strip().endswith("#"):
-                raise AuthenticationError(
-                    f"{target.device}: the login must be in the AOS-CX administrators group"
-                )
-            return
-        if family == PlatformFamily.IOS and not conn.check_enable_mode():
-            if not (target.credential and target.credential.enable):
-                raise AuthenticationError(
-                    f"{target.device}: login is not privileged and no enable secret is stored"
-                )
-            conn.enable()
+        try:
+            if family == PlatformFamily.AOS_CX:
+                # Administrators land at #; anything else cannot configure the switch.
+                if not conn.find_prompt().strip().endswith("#"):
+                    raise AuthenticationError(
+                        f"{target.device}: the login must be in the AOS-CX administrators group"
+                    )
+                return
+            if family == PlatformFamily.IOS and not conn.check_enable_mode():
+                if not (target.credential and target.credential.enable):
+                    raise AuthenticationError(
+                        f"{target.device}: login is not privileged and no enable secret is stored"
+                    )
+                conn.enable()
+        except ConnectError:
+            raise
+        except ValueError:
+            raise AuthenticationError(f"{target.device}: enable secret failed") from None
+        except Exception as exc:  # noqa: BLE001
+            raise ConnectError(
+                f"{target.device}: privilege check failed ({type(exc).__name__})"
+            ) from None

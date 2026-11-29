@@ -52,10 +52,44 @@ def _finalize(value: Any) -> Any:
     return value
 
 
+_MAX_RANGE = 100_000
+_MAX_REPEAT = 1_000_000
+_MAX_POWER_EXP = 64
+_MAX_POWER_BASE = 10_000
+
+
+def _bounded_range(*args: int) -> range:
+    seq = range(*args)
+    if len(seq) > _MAX_RANGE:
+        raise TemplateError(f"range() exceeds the {_MAX_RANGE} item template limit")
+    return seq
+
+
+class _TsunamiSandboxedEnvironment(ImmutableSandboxedEnvironment):
+    """Immutable sandbox with caps on sequence repetition and exponentiation."""
+
+    intercepted_binops = frozenset({"*", "**"})
+
+    def call_binop(self, context: Any, operator: str, left: Any, right: Any) -> Any:
+        if operator == "*":
+            if isinstance(left, (str, bytes, list, tuple)) and isinstance(right, int):
+                if len(left) * max(0, right) > _MAX_REPEAT:
+                    raise TemplateError("repeated value exceeds the template size limit")
+            elif isinstance(right, (str, bytes, list, tuple)) and isinstance(left, int):
+                if len(right) * max(0, left) > _MAX_REPEAT:
+                    raise TemplateError("repeated value exceeds the template size limit")
+        elif operator == "**":
+            if isinstance(right, (int, float)) and abs(right) > _MAX_POWER_EXP:
+                raise TemplateError("exponent exceeds the template limit")
+            if isinstance(left, (int, float)) and abs(left) > _MAX_POWER_BASE and right > 2:
+                raise TemplateError("power operation exceeds the template limit")
+        return super().call_binop(context, operator, left, right)
+
+
 def make_environment(*, globals: Mapping[str, Any] | None = None) -> SandboxedEnvironment:  # noqa: A002
     """The one Jinja environment configuration Tsunami uses."""
     # Immutable: templates (Claude writes drafts) cannot mutate the variables they are given.
-    env = ImmutableSandboxedEnvironment(
+    env = _TsunamiSandboxedEnvironment(
         undefined=jinja2.StrictUndefined,
         trim_blocks=True,
         lstrip_blocks=True,
@@ -64,6 +98,7 @@ def make_environment(*, globals: Mapping[str, Any] | None = None) -> SandboxedEn
         loader=None,
         finalize=_finalize,
     )
+    env.globals["range"] = _bounded_range
     env.filters.update(FILTERS)
     if globals:
         env.globals.update(globals)

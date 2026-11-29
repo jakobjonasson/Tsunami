@@ -50,13 +50,17 @@ def main(argv: list[str] | None = None) -> int:
     secrets = KeyringSecretStore(index_path=paths.settings / "credential-index.json")
     bootstrap.migrate_credentials(secrets)
 
-    def apply_theme() -> None:
+    def apply_settings() -> None:
+        import logging
+
         theme.apply(app, theme.resolve(ctx.settings.theme, app))
+        level = getattr(logging, str(ctx.settings.log_level).upper(), logging.INFO)
+        logging.getLogger().setLevel(level)
 
     ctx = AppContext(paths, settings, history, secrets)
-    apply_theme()
-    app.styleHints().colorSchemeChanged.connect(lambda _: apply_theme())
-    ctx.settings_changed.connect(apply_theme)
+    apply_settings()
+    app.styleHints().colorSchemeChanged.connect(lambda _: apply_settings())
+    ctx.settings_changed.connect(apply_settings)
 
     # The Tsunami password: set on first launch, else asked for before the window opens.
     lock = LockManager(paths, secrets, settings)
@@ -76,8 +80,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return app.exec()
     finally:
+        from PySide6.QtCore import QThreadPool
+
         if bridge is not None:
             bridge.stop()
+        QThreadPool.globalInstance().waitForDone(5000)
         history.close()
 
 

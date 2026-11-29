@@ -245,7 +245,11 @@ def load_workspace(root: Path, *, render: bool = True) -> Workspace:
 
 
 def validate_play_text(
-    workspace: Workspace, text: str, path: Path | str, secrets: Any = None
+    workspace: Workspace,
+    text: str,
+    path: Path | str,
+    secrets: Any = None,
+    settings: Any = None,
 ) -> list[Issue]:
     """Validate play YAML that may not be on disk (the MCP validate and write_draft tools).
 
@@ -269,7 +273,7 @@ def validate_play_text(
     entry = PlayEntry(path=rel, draft=rel.parts[:1] == ("drafts",), play=play)
     loader.check_play_against_workspace(entry, doc, workspace)
     if not any(i.severity == Severity.ERROR for i in loader.issues):
-        renderer = Renderer(workspace, secrets=secrets)
+        renderer = Renderer(workspace, settings=settings, secrets=secrets)
         loader.issues.extend(entry_render_issues(workspace, entry, doc, renderer))
     return sorted(loader.issues, key=lambda i: (str(i.file), i.line or 0))
 
@@ -405,8 +409,15 @@ class _Loader:
         """A site file's variables. Its jump_host key is a setting, not a variable: it is
         read into jumps (None = direct) and kept out of the variables."""
         doc = self.doc(path)
-        if doc is None or not isinstance(doc.data, dict) or "jump_host" not in doc.data:
-            return self.load_vars(path)
+        if doc is None:
+            return {}
+        if not isinstance(doc.data, dict) or "jump_host" not in doc.data:
+            data = {} if doc.data is None else doc.data
+            model = self.model(VarsFile, doc, data, "vars")
+            if model is None:
+                return {}
+            self.lint_vars(doc, model.root, ())
+            return dict(model.root)
         raw = no_jump(doc.data["jump_host"])
         if raw is None:
             jumps[name] = None

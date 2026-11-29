@@ -172,9 +172,21 @@ class Rendering:
         return "\n".join(parts) + "\n", spans
 
     def render_hash(self) -> str:
-        """sha256 of the masked render: approvals compare it at execution time."""
+        """sha256 of the canonical render: approvals compare it at execution time."""
+        canon = self._secrets.canonical
         payload = {
-            "steps": [[s.kind, s.skipped, list(s.lines)] for s in self.masked_steps()],
+            "steps": [
+                [
+                    s.kind,
+                    s.skipped,
+                    [canon(line) for line in s.lines],
+                    s.expect_prompt,
+                    s.answer,
+                    s.read_timeout,
+                    list(s.owns),
+                ]
+                for s in self.steps
+            ],
             "checks": [[c.phase, c.exec, c.expect, c.expect_not, c.reachable] for c in self.checks],
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
@@ -215,27 +227,28 @@ class _Login:
 
 class _LoginFunction:
     """login(name) in templates. The customer must allow the login (core.logins); the
-    username is read from the saved logins, or is a placeholder in validation renders."""
+    username is read from the saved logins, or is a placeholder in validation renders.
+    All internal attributes are underscore-prefixed so Jinja's sandbox blocks template access."""
 
     def __init__(
         self, customer: Any, collector: SecretCollector, secrets: Any, *, validation: bool
     ) -> None:
-        self.customer, self.collector = customer, collector
-        self.secrets, self.validation = secrets, validation
+        self._customer, self._collector = customer, collector
+        self._secrets, self._validation = secrets, validation
         self._seen: dict[str, _Login] = {}
 
     def __call__(self, name: object) -> _Login:
-        if self.customer is None:
+        if self._customer is None:
             raise LoginRefError(refusal(name, "?"))
-        name = check_allowed(name, self.customer)
+        name = check_allowed(name, self._customer)
         if name not in self._seen:
-            if self.validation:
+            if self._validation:
                 view = LoginView(PLACEHOLDER_USERNAME, True)
-            elif self.secrets is None:
+            elif self._secrets is None:
                 raise LoginRefError("login() needs the saved logins, which this render lacks")
             else:
-                view = read_login(self.secrets, name)  # the usual unlock message if locked
-            self._seen[name] = _Login(name, view, self.collector)
+                view = read_login(self._secrets, name)  # the usual unlock message if locked
+            self._seen[name] = _Login(name, view, self._collector)
         return self._seen[name]
 
 
@@ -258,30 +271,33 @@ class _SecretFunction:
     field names, which fields are plain) comes from the store; without the store (workspace
     validation) a field reads as plain placeholder text and the sink rule for it is checked
     when the play renders with the store.
+
+    All internal attributes and helpers are underscore-prefixed so Jinja's sandbox cannot
+    reach the live secret store from a template.
     """
 
     def __init__(self, collector: SecretCollector, secrets: Any, *, validation: bool) -> None:
-        self.collector, self.secrets, self.validation = collector, secrets, validation
+        self._collector, self._secrets, self._validation = collector, secrets, validation
         self._names: dict[str, frozenset[str]] = {}
         self._shapes: dict[tuple[str, str], _Shape] = {}
 
-    def shape(self, customer: str, name: str) -> _Shape | None:
-        if self.secrets is None:
+    def _shape(self, customer: str, name: str) -> _Shape | None:
+        if self._secrets is None:
             return None
         if customer not in self._names:
-            self._names[customer] = frozenset(self.secrets.list_secrets(customer))
+            self._names[customer] = frozenset(self._secrets.list_secrets(customer))
         if name not in self._names[customer]:
             raise SecretRefError(missing_secret_message(customer, name))
         key = (customer, name)
         if key not in self._shapes:
-            saved = self.secrets.get_secret_fields(customer, name)
+            saved = self._secrets.get_secret_fields(customer, name)
             plain = {k: saved.values[k] for k in saved.plain}
             self._shapes[key] = _Shape(frozenset(saved.values), plain, saved.single)
         return self._shapes[key]
 
     def __call__(self, ref: object, field: object = None) -> str:
-        customer, name = self.collector.parse(ref)
-        shape = self.shape(customer, name)
+        customer, name = self._collector.parse(ref)
+        shape = self._shape(customer, name)
         if field is None:
             if shape is not None and not shape.single:
                 raise SecretRefError(
@@ -289,17 +305,17 @@ class _SecretFunction:
                     f"secret({name!r}, 'field'), or prompt_name.field with a prompt of type "
                     "'secret'"
                 )
-            return self.collector.field_ref(customer, name)
+            return self._collector.field_ref(customer, name)
         if not isinstance(field, str) or not FIELD_NAME_RE.fullmatch(field):
             raise SecretRefError(f"secret({name!r}, ...) takes a field name, got {field!r}")
         if shape is None:
             # Unknown shape: a placeholder in validation, masked otherwise.
-            if self.validation:
+            if self._validation:
                 return "placeholder"
-            return self.collector.field_ref(customer, name, field)
+            return self._collector.field_ref(customer, name, field)
         if shape.single:
             if field == SINGLE_FIELD:
-                return self.collector.field_ref(customer, name)
+                return self._collector.field_ref(customer, name)
             raise SecretRefError(f"{name!r} is a single value, with no field {field!r}")
         if field not in shape.fields:
             raise SecretRefError(
@@ -307,7 +323,7 @@ class _SecretFunction:
             )
         if field in shape.plain:
             return shape.plain[field]
-        return self.collector.field_ref(customer, name, field)
+        return self._collector.field_ref(customer, name, field)
 
 
 class SecretView:
@@ -441,7 +457,7 @@ class Renderer:
                 )
             text = (self.workspace.root / source).read_text(encoding="utf-8-sig")
             rendered = self._render(text, source.as_posix(), context, file=source)
-            lines = self._lines(rendered, driver)
+            lines = self._lines(rendered, driver, file=source)
             self._sinks(lines, collector, driver, file=source)
             return RenderedStep(**base, source=source, lines=tuple(lines))
 
@@ -450,7 +466,7 @@ class Renderer:
             for j, raw in enumerate(step.config):
                 loc = ("steps", i, "config", j)
                 rendered = self._inline(entry, raw, loc, context)
-                lines.extend(self._lines(rendered, driver))
+                lines.extend(self._lines(rendered, driver, file=entry.path))
             self._sinks(lines, collector, driver, file=entry.path, loc=("steps", i))
             return RenderedStep(**base, source=None, lines=tuple(lines))
 
@@ -534,15 +550,21 @@ class Renderer:
     def _inline(self, entry: Any, raw: str, loc: tuple, context: dict[str, Any]) -> str:
         name = f"{entry.path.as_posix()}#{loc}"
         text = self._render(raw, name, context, file=entry.path, loc=loc)
-        if "\n" in text.strip("\n"):
+        if "\n" in text.strip("\n") or "\r" in text.rstrip("\r"):
             raise RenderError("renders to more than one line", file=entry.path, loc=loc)
         return text
 
     @staticmethod
-    def _lines(text: str, driver: PlatformDriver) -> list[str]:
-        # Split on "\n" only: str.splitlines() also breaks on \x85,   and others.
-        lines = (line.rstrip() for line in text.split("\n"))
-        return [line for line in lines if line.strip() and not driver.is_comment(line)]
+    def _lines(text: str, driver: PlatformDriver, *, file: Path | None = None) -> list[str]:
+        # Split on "\n" only: str.splitlines() also breaks on \x85, \u2028 and others.
+        out: list[str] = []
+        for raw_line in text.split("\n"):
+            line = raw_line.rstrip()
+            if "\r" in line:
+                raise RenderError("rendered line contains an embedded carriage return", file=file)
+            if line.strip() and not driver.is_comment(line):
+                out.append(line)
+        return out
 
     @staticmethod
     def _sinks(
@@ -675,7 +697,10 @@ def _validation_targets(
     model_prompt = next((n for n, p in play.prompts.items() if p.type == PromptType.MODEL), None)
     platforms: list[Platform]
     if "platform" in play.vars:
-        platforms = [Platform(play.vars["platform"])]
+        try:
+            platforms = [Platform(play.vars["platform"])]
+        except ValueError:
+            return
     else:
         platforms = sorted({e.platform for e in catalog.selectable()})
     for platform in platforms:

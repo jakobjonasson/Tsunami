@@ -11,7 +11,6 @@ See design.md, MCP interface: Approval flow.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -59,14 +58,4 @@ def would_change(record: Any) -> bool:
 
 
 def deny(history: Any, job_id: str, *, denied_by: str) -> None:
-    job = history.get_job(job_id)
-    if job.status != JobStatus.AWAITING_APPROVAL:
-        raise TsunamiError(f"job {job_id[:8]} is {job.status}, not awaiting approval")
-    history.set_job_status(
-        job_id,
-        JobStatus.DENIED,
-        approved_by=denied_by,
-        approved_at=datetime.now(UTC),
-        finished_at=datetime.now(UTC),
-    )
-    history.cancel_ready_devices(job_id)
+    history.deny(job_id, denied_by=denied_by)

@@ -64,6 +64,11 @@ class NetmikoSession:
             self._leave_config_mode()
             failed = match.group("cmd") if match else None
             return ConfigResult(output=str(exc), failed_line=failed or "(unknown line)")
+        if hasattr(self.conn, "set_base_prompt"):
+            try:
+                self.conn.set_base_prompt()
+            except Exception:  # noqa: BLE001, S110 - best effort after hostname changes
+                pass
         return ConfigResult(output=output)
 
     def send_exec(
