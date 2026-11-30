@@ -2,7 +2,7 @@
 
 Network changes are still mostly made one switch at a time: log in, paste commands, check, repeat, across dozens or hundreds of devices, with no preview and little record of what changed. Tsunami replaces that box-by-box CLI work with templated changes pushed to a whole fleet of Cisco and HPE Aruba switches (up to 200 per run) over SSH or console. It runs as a desktop app on an ordinary Windows PC. It installs without admin rights and needs no Linux server, database or agent on the switches. Every change is shown as a diff against the live config before anything is sent, then goes to one canary device first, with a backup and automatic rollback if its checks fail.
 
-Claude can investigate the network and draft changes through a local MCP server, but never sees a credential, and a person approves changes to customer devices in the GUI.
+AI Agents can investigate the network and draft changes through a local MCP server, but never see a credential, and a person approves changes to customer devices in the GUI.
 
 ![A check run in Tsunami: the lines each switch would gain (green) and lose (red), with Apply changes waiting for approval](docs/images/check-diff.png)
 
@@ -47,19 +47,19 @@ Older Cisco and HP switches that offer only SHA-1 SSH algorithms are reached thr
 
 **Claude and Antigravity over MCP** (the tools are listed in `TOOL_NAMES`)
 - Register Tsunami's MCP server with Claude Desktop or Antigravity from the installer, from Settings, or via `--register-claude-desktop` / `--register-antigravity`.
-- Read the workspace and history: `list_customers`, `list_devices`, `list_plays`, `list_snippets`, `read_play`, `read_snippet`, `resolved_vars`, `validate`, `render`, `list_models`, `list_jobs`, `get_job` (filtered to some devices, a summary or diff only, and able to wait for the job to change instead of polling), and `get_policy` (what Claude may do now, and its allowlist requests).
+- Read the workspace and history: `list_customers`, `list_devices`, `list_plays`, `list_snippets`, `read_play`, `read_snippet`, `resolved_vars`, `validate`, `render`, `list_models`, `list_jobs`, `get_job` (filtered to some devices, a summary or diff only, and able to wait for the job to change instead of polling), and `get_policy` (what AI Agents may do now, and their allowlist requests).
 - Write drafts under `drafts/` (`write_draft`, `delete_draft`); only a person promotes one.
 - Read devices: `show` for allowlisted commands (matched by command prefix), `show_many` (one command on many devices, as a job), `check` and `compliance` (both with `targets`, so a big fleet can be split). `request_allowlist_addition` asks a person to allow another `show` command in Settings.
 - Change devices: `request_run`, approved in the GUI (lab customers may skip approval if the policy allows), and `cancel_job` (a request before approval, or a lab run, check or sweep while it runs). No tool reads backups or restores one.
 - Add to the inventory when Settings allow it (off by default): `add_customer`, `add_site`, `add_role`, `add_devices` (with `create_sites` and `create_roles`) and `add_model` (a custom hardware model). Changes to any device field and removals are only proposed: `propose_inventory_change` waits for approval, and `get_inventory_proposal` reports the outcome.
 - `mcp-policy.yml` sets whether MCP is on, the highest tool tier (read-only stops all change requests), whether lab changes need approval, blocked customers, the rate limit and the show allowlist. Edit it in Settings or in VS Code.
-- Claude never receives a credential or secret value, every result is redacted, and every call is audited.
+- AI Agents never receive a credential or secret value, every result is redacted, and every call is recorded.
 
 ## How it works
 
-- **Workspace:** a folder of YAML and Jinja files the user edits in VS Code: `inventory/` (customers, sites, devices; device types are roles), `plays/` (initial, push, baseline), `snippets/`, and `drafts/` (Claude's writing area). The GUI edits inventory through context menus too.
+- **Workspace:** a folder of YAML and Jinja files the user edits in VS Code: `inventory/` (customers, sites, devices; device types are roles), `plays/` (initial, push, baseline), `snippets/`, and `drafts/` (AI Agents' writing area). The GUI edits inventory through context menus too.
 - **Engine (`core/`):** validates, renders templates (secrets as `secret('customer/name')` placeholders), diffs against running config, and pushes with canary, batches, backups and rollback. Every outbound string goes through one redactor.
-- **GUI (`tsunami.exe`):** the only place changes are approved and run. It holds the unlocked credential vault (the Tsunami password, set on first launch) and serves Claude's tool calls.
+- **GUI (`tsunami.exe`):** the only place changes are approved and run. It holds the unlocked credential vault (the Tsunami password, set on first launch) and serves the AI Agents' tool calls.
 - **MCP server (`tsunami-mcp.exe`):** a stdio relay. It holds no credentials: each tool call goes over a local named pipe to the GUI, which runs it only while unlocked (403 when locked, 503 when Tsunami is closed).
 - **Local data:** `%APPDATA%\Tsunami` (settings, MCP policy), `%LOCALAPPDATA%\Tsunami` (`history.db`, backups, redacted copies opened in VS Code under `backup-views`, logs, known_hosts, `vault.json`). Logins and secrets live in Windows Credential Manager, encrypted under the Tsunami password: one entry per value (`tsunami/<key>`), local-machine persistence only (see `core/secret_store.py` for why).
 
@@ -95,7 +95,7 @@ Integration tests need a CML lab (`TSUNAMI_CML=1`) or a COM port (`TSUNAMI_SERIA
 | `core/backups.py`, `drift.py`, `restore.py` | Config backups: saving, comparing (redacted), the drift check, and restoring a backup to a device |
 | `core/approvals.py`, `history.py`, `migrations/` | Approval flow (ready / no_changes), `history.db` |
 | `core/operations.py`, `reveal.py` | Operations recorded as jobs (show, discovery, restore...), press-to-reveal of masked values |
-| `core/inventory_edit.py`, `inventory_proposals.py`, `drafts.py`, `pathguard.py` | Inventory edits, inventory changes Claude proposes, draft promotion, MCP path checks |
+| `core/inventory_edit.py`, `inventory_proposals.py`, `drafts.py`, `pathguard.py` | Inventory edits, inventory changes AI Agents propose, draft promotion, MCP path checks |
 | `src/tsunami/gui/` | PySide6 GUI: `main_window.py` (VS Code-style shell), `lock.py` (password and auto-lock), `screens/` (one module per view) |
 | `src/tsunami/mcp_server/` | `tools.py` (the tools, listed in `TOOL_NAMES`), `enforcement.py` (policy, redaction, audit), `bridge.py` (the relay), `server.py` |
 | `tests/unit`, `tests/gui` | Unit and pytest-qt tests; `test_mcp_leaks.py` is a blind secret-leak suite |
