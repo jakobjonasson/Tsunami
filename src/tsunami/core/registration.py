@@ -20,9 +20,11 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from tsunami.core.issues import TsunamiError
+from tsunami.core.paths import atomic_replace
 
 SERVER_NAME = "tsunami"
 CONFIG_NAME = "claude_desktop_config.json"
+ANTIGRAVITY_CONFIG_NAME = "mcp_config.json"
 
 
 def claude_desktop_config_paths(environ: Mapping[str, str] | None = None) -> list[Path]:
@@ -56,9 +58,28 @@ def register_claude_desktop_all(exe_path: Path) -> list[Path]:
     return paths
 
 
+def antigravity_config_path(environ: Mapping[str, str] | None = None) -> Path:
+    """Global Antigravity MCP config path (~/.gemini/config/mcp_config.json)."""
+    env = os.environ if environ is None else environ
+    home = env.get("USERPROFILE") or env.get("HOME")
+    base = Path(home) if home else Path.home()
+    return base / ".gemini" / "config" / ANTIGRAVITY_CONFIG_NAME
+
+
+def register_antigravity(exe_path: Path, config_path: Path | None = None) -> Path:
+    """Add or update the tsunami MCP entry in Antigravity's global mcp_config.json.
+    Returns the .bak path if the file existed, else the written config path."""
+    target = antigravity_config_path() if config_path is None else Path(config_path)
+    return _register_mcp_config(exe_path, target)
+
+
 def register_claude_desktop(exe_path: Path, config_path: Path) -> Path:
     """Add or update the tsunami server entry. Returns the .bak path, or the config path
     if the file did not exist. Every other key and server is preserved."""
+    return _register_mcp_config(exe_path, config_path)
+
+
+def _register_mcp_config(exe_path: Path, config_path: Path) -> Path:
     config_path = Path(config_path)
     exe = Path(os.path.abspath(exe_path))
     data: dict = {}
@@ -89,7 +110,7 @@ def register_claude_desktop(exe_path: Path, config_path: Path) -> Path:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             json.dump(data, handle, indent=2)
             handle.write("\n")
-        os.replace(tmp, config_path)
+        atomic_replace(tmp, config_path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise

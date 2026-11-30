@@ -71,7 +71,8 @@ if (-not $SkipInstaller) {
         }
         Write-Host "Installer: $setup"
     } else {
-        Write-Host 'Inno Setup 6 (ISCC.exe) not found; skipping the installer.'
+        Write-Error 'Inno Setup 6 (ISCC.exe) not found. Install Inno Setup 6 or pass -SkipInstaller.'
+        exit 1
     }
 }
 Write-Host 'Build complete: dist\Tsunami'

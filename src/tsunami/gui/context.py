@@ -16,7 +16,6 @@ from typing import Any
 
 from PySide6.QtCore import QObject, QRunnable, QSettings, QThreadPool, Signal
 
-from tsunami.core.models.jobs import ALARM_DEVICE_STATUSES
 from tsunami.core.models.settings import AppSettings, save_settings
 from tsunami.core.paths import AppPaths
 from tsunami.core.runner import Runner
@@ -194,13 +193,9 @@ class AppContext(QObject):
     def unacknowledged_alarms(self, limit: int = 200) -> list[str]:
         """Recent job ids with a device that may be half-configured, not yet acknowledged."""
         acknowledged = set(self.qsettings.value("alarms/acknowledged", [], list) or [])
-        alarms = []
-        for job in self.history.list_jobs(limit=limit):
-            if job.id in acknowledged:
-                continue
-            if any(d.status in ALARM_DEVICE_STATUSES for d in self.history.devices(job.id)):
-                alarms.append(job.id)
-        return alarms
+        candidates = [j.id for j in self.history.list_jobs(limit=limit) if j.id not in acknowledged]
+        alarmed = self.history.alarm_job_ids(candidates)
+        return [jid for jid in candidates if jid in alarmed]
 
     def acknowledge_alarm(self, job_id: str) -> None:
         acknowledged = list(self.qsettings.value("alarms/acknowledged", [], list) or [])

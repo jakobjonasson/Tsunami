@@ -197,6 +197,7 @@ class SettingsTab(QWidget):
         self._refresh_notice()
         self._update_dirty()
         self.ctx.settings_changed.connect(self._on_ctx_settings)
+        self.ctx.workspace_changed.connect(self._on_workspace_changed)
         app = QGuiApplication.instance()
         if app is not None:
             app.applicationStateChanged.connect(self._on_app_state)
@@ -377,6 +378,19 @@ class SettingsTab(QWidget):
         self._populate_policy(self._loaded_policy)
         self._update_dirty()
 
+    def confirm_close(self) -> bool:
+        """Return True to close the tab, asking before discarding unsaved edits."""
+        if not self.is_dirty():
+            return True
+        answer = QMessageBox.question(
+            self,
+            "Unsaved settings",
+            "Settings has unsaved changes. Discard them and close?",
+            QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        return answer == QMessageBox.StandardButton.Discard
+
     # -- form values -------------------------------------------------------------------------------
 
     def _settings_fields(self) -> dict[str, Any]:
@@ -432,7 +446,7 @@ class SettingsTab(QWidget):
             self.lab_drafts.setChecked(policy.lab_allow_drafts)
             self.trust_keys.setChecked(policy.trust_new_host_keys)
             self.inventory_edits.setChecked(policy.inventory_edits)
-            self._rebuild_blocked(policy)
+            self._rebuild_blocked(list(policy.customers_blocked))
             self.allow_lines.set_values(policy.show_allowlist)
             self.pipe_lines.set_values(policy.pipes)
             self.max_targets.setValue(policy.max_check_targets)
@@ -444,18 +458,32 @@ class SettingsTab(QWidget):
         self._loaded_enabled = policy.enabled
         self._policy_snap = self._policy_fields()
 
-    def _rebuild_blocked(self, policy: McpPolicy) -> None:
+    def _rebuild_blocked(self, blocked: list[str] | set[str]) -> None:
         for box in self.blocked_boxes.values():
             self._blocked_layout.removeWidget(box)
             box.deleteLater()
         self.blocked_boxes = {}
         known = sorted(set(self.ctx.workspace.customers if self.ctx.workspace else ()))
-        for slug in [*known, *(b for b in policy.customers_blocked if b not in known)]:
+        extra = [b for b in blocked if b not in known]
+        for slug in [*known, *extra]:
             box = QCheckBox(slug)
-            box.setChecked(slug in policy.customers_blocked)
+            box.setChecked(slug in blocked)
             box.toggled.connect(self._on_edit)
             self.blocked_boxes[slug] = box
             self._blocked_layout.addWidget(box)
+
+    def _on_workspace_changed(self) -> None:
+        """Refresh customer checkboxes when the workspace reloads without losing dirty edits."""
+        was_dirty = self.is_dirty("policy")
+        checked = [s for s, b in self.blocked_boxes.items() if b.isChecked()]
+        was_loading, self._loading = self._loading, True
+        try:
+            self._rebuild_blocked(checked)
+        finally:
+            self._loading = was_loading
+        if not was_dirty:
+            self._policy_snap = self._policy_fields()
+        self._update_dirty()
 
     # -- disk changes ------------------------------------------------------------------------------
 
@@ -968,13 +996,20 @@ class SettingsTab(QWidget):
     # -- Claude ------------------------------------------------------------------------------------
 
     def _build_claude(self) -> None:
-        layout = self._section("claude", "Claude")
+        layout = self._section("claude", "Claude & Antigravity")
         self.claude_notice = QLabel("")
         self.claude_notice.setWordWrap(True)
         layout.addWidget(self.claude_notice)
+        buttons = QHBoxLayout()
         self.register_button = QPushButton("Register with Claude Desktop")
         self.register_button.clicked.connect(lambda _=False: self.register_claude())
-        layout.addWidget(self.register_button)
+        buttons.addWidget(self.register_button)
+        self.register_antigravity_button = QPushButton("Register with Antigravity")
+        self.register_antigravity_button.clicked.connect(
+            lambda _=False: self.register_antigravity()
+        )
+        buttons.addWidget(self.register_antigravity_button)
+        layout.addLayout(buttons)
         layout.addWidget(QLabel("Claude Code command"))
         self.code_command = QLineEdit()
         self.code_command.setReadOnly(True)
@@ -994,11 +1029,13 @@ class SettingsTab(QWidget):
                 "app; a development run has no executable to register."
             )
             self.register_button.setEnabled(False)
+            self.register_antigravity_button.setEnabled(False)
             self.code_command.setText("")
             self.copy_button.setEnabled(False)
         else:
             self.claude_notice.setText(f"Registers {exe}")
             self.register_button.setEnabled(True)
+            self.register_antigravity_button.setEnabled(True)
             self.code_command.setText(registration.claude_code_command(exe))
             self.copy_button.setEnabled(True)
 
@@ -1018,6 +1055,24 @@ class SettingsTab(QWidget):
             "the window does not reload the config."
         )
         self.shell.notify("Registered with Claude Desktop. Quit it from the tray and reopen it.")
+        return True
+
+    def register_antigravity(self) -> bool:
+        exe = find_mcp_exe()
+        if exe is None:
+            self.shell.notify("tsunami-mcp.exe was not found next to the app.", "error")
+            return False
+        try:
+            target = registration.antigravity_config_path()
+            registration.register_antigravity(exe, target)
+        except (TsunamiError, OSError) as exc:
+            self.shell.notify(f"Registration failed: {exc}", "error")
+            return False
+        self.claude_notice.setText(
+            f"Registered with Antigravity in {target} (a .bak copy is next to it if it "
+            "already existed). Reopen Antigravity to load the Tsunami tools."
+        )
+        self.shell.notify("Registered with Antigravity. Reopen Antigravity to load Tsunami.")
         return True
 
     def copy_command(self) -> None:

@@ -8,8 +8,10 @@ import pytest
 
 from tsunami.core.issues import TsunamiError
 from tsunami.core.registration import (
+    antigravity_config_path,
     claude_code_command,
     claude_desktop_config_paths,
+    register_antigravity,
     register_claude_desktop,
     register_claude_desktop_all,
 )
@@ -132,3 +134,22 @@ def test_claude_code_command():
     cmd = claude_code_command(EXE)
     assert cmd.startswith("claude mcp add --scope user tsunami -- ")
     assert "tsunami-mcp.exe" in cmd
+
+
+def test_antigravity_config_path(tmp_path):
+    path = antigravity_config_path({"USERPROFILE": str(tmp_path)})
+    assert path == tmp_path / ".gemini" / "config" / "mcp_config.json"
+
+
+def test_register_antigravity_merges_and_backs_up(tmp_path):
+    cfg = tmp_path / ".gemini" / "config" / "mcp_config.json"
+    cfg.parent.mkdir(parents=True)
+    original = {"mcpServers": {"existing": {"url": "https://example.test/mcp"}}}
+    cfg.write_text(json.dumps(original))
+    bak = register_antigravity(EXE, cfg)
+    assert bak == cfg.with_name("mcp_config.json.bak")
+    assert json.loads(bak.read_text()) == original
+    data = json.loads(cfg.read_text())
+    assert set(data["mcpServers"]) == {"existing", "tsunami"}
+    assert data["mcpServers"]["tsunami"]["args"] == []
+    assert data["mcpServers"]["tsunami"]["command"].lower().endswith("tsunami-mcp.exe")

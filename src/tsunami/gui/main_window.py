@@ -366,12 +366,18 @@ class MainWindow(QMainWindow):
         self._update_editor_stack()
         return widget
 
-    def close_tab(self, key: str) -> None:
-        widget = self._tabs.pop(key, None)
-        if widget is not None:
-            widget.close()
-            self.editor.removeTab(self.editor.indexOf(widget))
-            widget.deleteLater()
+    def close_tab(self, key: str, *, force: bool = False) -> None:
+        widget = self._tabs.get(key)
+        if widget is None:
+            return
+        if not force:
+            confirm = getattr(widget, "confirm_close", None)
+            if callable(confirm) and not confirm():
+                return
+        self._tabs.pop(key, None)
+        widget.close()
+        self.editor.removeTab(self.editor.indexOf(widget))
+        widget.deleteLater()
         self._update_editor_stack()
 
     def show_view(self, view_id: str) -> None:
@@ -778,7 +784,7 @@ class MainWindow(QMainWindow):
             if page is current:
                 settings.setValue("window/view", view_id)
         for key in list(self._tabs):
-            self.close_tab(key)
+            self.close_tab(key, force=True)
         self.poller.stop()
         self.tray.hide()
         QThreadPool.globalInstance().waitForDone(5000)

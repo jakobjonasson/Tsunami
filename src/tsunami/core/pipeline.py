@@ -13,12 +13,13 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any
 
 from tsunami.core.backups import write_backup
+from tsunami.core.checks import _tcp_connect as _default_tcp_connect
 from tsunami.core.checks import run_check
 from tsunami.core.diff import diff_config
 from tsunami.core.errordetect import find_error
@@ -92,6 +93,9 @@ class JobContext:
     # The check behind an MCP change request: a checked device is ready or no_changes,
     # never success, since nothing was applied (runner.RunRequest.approval_check).
     approval_check: bool = False
+    # Resolves secret()/login() refs that only appeared after facts were gathered.
+    resolve_secrets: Callable[[Iterable[str], Mapping[str, Any]], dict[str, str]] | None = None
+    exact_exempt: frozenset[str] = frozenset()
 
 
 class _Stop(Exception):
@@ -116,11 +120,18 @@ class DevicePipeline:
         self.changed = False  # any config or exec step was sent
         self.running_size: int | None = None  # bytes of running config, for the snapshot
         self.output: list[str] = []  # this device's job log, redacted; kept in history
+        self._target: ConnectTarget | None = None
+        self._secret_values: dict[str, str] | None = None
+        self._redactor: Redactor | None = None
+
+    @property
+    def redactor(self) -> Redactor:
+        return self._redactor or self.ctx.redactor
 
     # -- events and history ------------------------------------------------------
 
     def status(self, status: DeviceStatus, detail: str = "", **fields: Any) -> None:
-        detail = self.ctx.redactor.text(detail)
+        detail = self.redactor.text(detail)
         if self.output:
             fields.setdefault("output_redacted", "\n".join(self.output)[-_OUTPUT_KEEP:])
         self.ctx.history.update_device(self.ctx.job_id, self.label, status=status, **fields)
@@ -131,7 +142,7 @@ class DevicePipeline:
         )
 
     def log(self, text: str) -> None:
-        redacted = self.ctx.redactor.text(text)
+        redacted = self.redactor.text(text)
         self.output.append(redacted)
         self.ctx.emit(DeviceLog(job_id=self.ctx.job_id, device=self.label, text=redacted))
 
@@ -164,12 +175,12 @@ class DevicePipeline:
                 stop.status,
                 stop.detail,
                 finished_at=_now(),
-                error_redacted=ctx.redactor.text(stop.detail) or None,
+                error_redacted=self.redactor.text(stop.detail) or None,
             )
             return stop.status
         except Exception as exc:  # anything unexpected fails this device, never the run
             log.exception("device %s failed unexpectedly", self.label)
-            detail = redact_exception(exc, ctx.redactor)
+            detail = redact_exception(exc, self.redactor)
             self.status(DeviceStatus.FAILED, detail, finished_at=_now(), error_redacted=detail)
             return DeviceStatus.FAILED
         finally:
@@ -181,11 +192,11 @@ class DevicePipeline:
             if leased and self.device is not None:
                 ctx.history.release_lease(customer, self.device.name, ctx.job_id)
 
-    def connect(self) -> None:
+    def _build_target(self) -> ConnectTarget:
         ctx, device = self.ctx, self.device
         method = ctx.settings.method
         platform = self.platform()
-        target = ConnectTarget(
+        return ConnectTarget(
             customer=ctx.play.customer,
             device=self.label,
             host=device.host if device else None,
@@ -203,6 +214,20 @@ class DevicePipeline:
             cancel=ctx.cancel,
             log=self.log,
         )
+
+    def _tcp_connect(self, host: str, port: int, timeout: float) -> bool:
+        target = self._target or self._build_target()
+        if target.jump is not None:
+            checker = getattr(self.ctx.transport, "check_reachable", None)
+            if callable(checker):
+                probe = replace(target, host=host, port=port, connect_timeout=max(1, int(timeout)))
+                return bool(checker(probe))
+        return _default_tcp_connect(host, port, timeout)
+
+    def connect(self) -> None:
+        ctx = self.ctx
+        target = self._build_target()
+        self._target = target
         note = ctx.credential_notes.get(self.label)
         if note:
             self.log(f"login: {note}; connecting without one")
@@ -340,6 +365,21 @@ class DevicePipeline:
         settings = ctx.settings
         family = PLATFORM_FAMILY[rendering.platform]
 
+        # Resolve any secret()/login() refs that only appeared once facts were gathered.
+        self._secret_values = dict(ctx.secret_values)
+        missing = [ref for ref in rendering.secret_refs if ref not in self._secret_values]
+        if missing:
+            if ctx.resolve_secrets is None:
+                raise _Stop(DeviceStatus.FAILED, f"unresolved secret reference: {missing[0]}")
+            try:
+                extra = ctx.resolve_secrets(missing, self.prompts)
+            except TsunamiError as exc:
+                raise _Stop(DeviceStatus.FAILED, redact_exception(exc, self.redactor)) from None
+            self._secret_values.update(extra)
+            redact_extra = [v for v in extra.values() if v not in ctx.exact_exempt]
+            if redact_extra:
+                self._redactor = self.redactor.with_values(redact_extra)
+
         for check in (c for c in rendering.checks if c.phase == "pre"):
             result = run_check(
                 check,
@@ -347,6 +387,7 @@ class DevicePipeline:
                 host=self.device.host if self.device else "",
                 port=self.device.port if self.device else 22,
                 connect_timeout=settings.connect_timeout,
+                tcp_connect=self._tcp_connect,
             )
             if not result.ok:
                 raise _Stop(DeviceStatus.SKIPPED_PRECHECK, f"{result.name}: {result.detail}")
@@ -366,7 +407,7 @@ class DevicePipeline:
         except RollbackError as exc:
             raise _Stop(
                 DeviceStatus.FAILED,
-                f"rollback preparation failed: {redact_exception(exc, ctx.redactor)}",
+                f"rollback preparation failed: {redact_exception(exc, self.redactor)}",
             ) from None
 
         try:
@@ -374,7 +415,7 @@ class DevicePipeline:
             if failure is None:
                 failure = self.post_checks(rendering)
         except Exception as exc:  # noqa: BLE001 - transport/render error triggers rollback
-            failure = f"apply failed: {redact_exception(exc, ctx.redactor)}"
+            failure = f"apply failed: {redact_exception(exc, self.redactor)}"
         if failure is None:
             confirmed = False
             try:
@@ -391,7 +432,7 @@ class DevicePipeline:
                     if save_err:
                         raise TsunamiError(f"write memory: {save_err}")
             except Exception as exc:  # noqa: BLE001 - reported, then rolled back below
-                failure = f"confirm/save failed: {redact_exception(exc, ctx.redactor)}"
+                failure = f"confirm/save failed: {redact_exception(exc, self.redactor)}"
                 if confirmed and self.prepared.mode == RollbackMode.REVERT_TIMER:
                     # Revert timer was already disarmed by confirm(); do not invoke timer revert.
                     warning = self.clean_up(strategy)
@@ -401,12 +442,12 @@ class DevicePipeline:
                         msg,
                         finished_at=_now(),
                         backup_path=backup_path,
-                        error_redacted=ctx.redactor.text(msg),
+                        error_redacted=self.redactor.text(msg),
                     )
                     return DeviceStatus.FAILED
             else:
                 warning = self.clean_up(strategy)
-                extra = {"error_redacted": ctx.redactor.text(warning)} if warning else {}
+                extra = {"error_redacted": self.redactor.text(warning)} if warning else {}
                 self.status(
                     DeviceStatus.SUCCESS,
                     warning or "",
@@ -423,9 +464,8 @@ class DevicePipeline:
         ctx, session = self.ctx, self.session
         assert session is not None
         first_config = True
-        steps = (
-            rendering.materialize(ctx.secret_values) if rendering.secret_refs else rendering.steps
-        )
+        values = self._secret_values if self._secret_values is not None else ctx.secret_values
+        steps = rendering.materialize(values) if rendering.secret_refs else rendering.steps
         for step in steps:
             if ctx.cancel.is_set():
                 return "cancelled"
@@ -444,7 +484,7 @@ class DevicePipeline:
                 self.log(f"exec: {step.lines[0]}\n{result.output}")
                 if error:
                     self.ctx.history.update_device(
-                        ctx.job_id, self.label, failed_line=ctx.redactor.text(step.lines[0])
+                        ctx.job_id, self.label, failed_line=self.redactor.text(step.lines[0])
                     )
                     return f"step {step.index + 1}: {error}"
                 continue
@@ -456,7 +496,7 @@ class DevicePipeline:
             self.changed = True
             self.log(result.output)
             if not result.ok:
-                failed = ctx.redactor.text(result.failed_line or "")
+                failed = self.redactor.text(result.failed_line or "")
                 ctx.history.update_device(ctx.job_id, self.label, failed_line=failed or None)
                 return f"step {step.index + 1} rejected: {failed or result.error}"
         return None
@@ -470,6 +510,7 @@ class DevicePipeline:
                 host=self.device.host if self.device else "",
                 port=self.device.port if self.device else 22,
                 connect_timeout=ctx.settings.connect_timeout,
+                tcp_connect=self._tcp_connect,
             )
             self.log(f"post-check {result.name}: {'ok' if result.ok else result.detail}")
             if not result.ok:
@@ -477,7 +518,7 @@ class DevicePipeline:
         return None
 
     def roll_back(self, strategy, failure: str, backup_path: str | None) -> DeviceStatus:
-        ctx, session = self.ctx, self.session
+        session = self.session
         cancelled = failure == "cancelled"
         final = DeviceStatus.CANCELLED if cancelled else DeviceStatus.FAILED
         if not self.changed or self.prepared is None or self.prepared.mode == RollbackMode.NONE:
@@ -494,13 +535,13 @@ class DevicePipeline:
                 failure,
                 finished_at=_now(),
                 backup_path=backup_path,
-                error_redacted=ctx.redactor.text(failure),
+                error_redacted=self.redactor.text(failure),
             )
             return final
         try:
             strategy.revert(session, self.prepared)
         except Exception as exc:  # noqa: BLE001
-            detail = f"{failure}; rollback failed: {redact_exception(exc, ctx.redactor)}"
+            detail = f"{failure}; rollback failed: {redact_exception(exc, self.redactor)}"
             self.status(
                 DeviceStatus.ROLLBACK_FAILED,
                 detail,
@@ -519,7 +560,7 @@ class DevicePipeline:
             finished_at=_now(),
             backup_path=backup_path,
             rollback_status="ok",
-            error_redacted=ctx.redactor.text(failure),
+            error_redacted=self.redactor.text(failure),
         )
         return status
 
@@ -533,7 +574,7 @@ class DevicePipeline:
         except Exception as exc:  # noqa: BLE001 - reported, never rolled back for
             warning = (
                 f"could not delete the rollback copy {self.prepared.name}: "
-                f"{redact_exception(exc, self.ctx.redactor)}"
+                f"{redact_exception(exc, self.redactor)}"
             )
             self.log(warning)
             return warning

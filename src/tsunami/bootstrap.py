@@ -100,6 +100,27 @@ def register_claude_desktop_flag() -> int:
     return 0
 
 
+def register_antigravity_flag() -> int:
+    """Register tsunami-mcp.exe in Antigravity's global mcp_config.json."""
+    from tsunami.core.issues import TsunamiError
+    from tsunami.core.registration import antigravity_config_path, register_antigravity
+
+    exe = Path(sys.executable).parent / "tsunami-mcp.exe"
+    try:
+        if not exe.is_file():
+            raise TsunamiError(f"tsunami-mcp.exe not found next to {Path(sys.executable).name}")
+        target = antigravity_config_path()
+        register_antigravity(exe, target)
+    except (TsunamiError, OSError) as exc:
+        _report(f"Could not register with Antigravity: {exc}", error=True)
+        return 1
+    _report(
+        f"Registered with Antigravity in:\n{target}\n\n"
+        "Reopen Antigravity (or refresh MCP servers) to load the Tsunami tools."
+    )
+    return 0
+
+
 def _report(message: str, *, error: bool = False) -> None:
     if sys.stdout is not None and sys.stderr is not None:
         print(message, file=sys.stderr if error else sys.stdout)
@@ -114,8 +135,8 @@ def _report(message: str, *, error: bool = False) -> None:
 
 
 def handle_common_flags(argv: list[str], prog: str) -> int | None:
-    """Handle --version, --selftest and --register-claude-desktop. Returns an exit code if
-    handled."""
+    """Handle --version, --selftest, --register-claude-desktop and --register-antigravity.
+    Returns an exit code if handled."""
     if "--version" in argv:
         print(f"{prog} {__version__}")
         return 0
@@ -123,4 +144,6 @@ def handle_common_flags(argv: list[str], prog: str) -> int | None:
         return selftest()
     if "--register-claude-desktop" in argv:
         return register_claude_desktop_flag()
+    if "--register-antigravity" in argv:
+        return register_antigravity_flag()
     return None

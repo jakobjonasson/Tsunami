@@ -47,6 +47,22 @@ class DeviceTransport:
             return console.open(target)
         raise ConnectError(f"no transport for method {target.method}")
 
+    def check_reachable(self, target: ConnectTarget) -> bool:
+        """TCP reachability check, routing through any configured jump host."""
+        if target.method != ConnectionMethod.SSH:
+            return False
+        with self._lock:
+            if self._ssh is None:
+                from tsunami.core.transports.ssh import SshTransport
+
+                self._ssh = SshTransport(
+                    self.paths,
+                    benign=self.settings.benign_messages,
+                    legacy=self.settings.ssh_legacy_algorithms,
+                )
+            ssh = self._ssh
+        return ssh.check_reachable(target)
+
     def close(self) -> None:
         """End of run: close jump-host connections."""
         with self._lock:

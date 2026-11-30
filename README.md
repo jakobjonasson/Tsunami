@@ -45,7 +45,8 @@ Older Cisco and HP switches that offer only SHA-1 SSH algorithms are reached thr
 - View full backup opens one in its own tab; Open in VS Code opens a redacted copy (or VS Code's diff of two), never the raw file.
 - Restore from backup, over SSH or a console, onto a replacement switch: factory-new (Tsunami answers its setup prompts) or with only a login set. Rejected lines are listed and the rest still sent; the config is saved, read back and compared with the backup.
 
-**Claude over MCP** (the tools are listed in `TOOL_NAMES`)
+**Claude and Antigravity over MCP** (the tools are listed in `TOOL_NAMES`)
+- Register Tsunami's MCP server with Claude Desktop or Antigravity from the installer, from Settings, or via `--register-claude-desktop` / `--register-antigravity`.
 - Read the workspace and history: `list_customers`, `list_devices`, `list_plays`, `list_snippets`, `read_play`, `read_snippet`, `resolved_vars`, `validate`, `render`, `list_models`, `list_jobs`, `get_job` (filtered to some devices, a summary or diff only, and able to wait for the job to change instead of polling), and `get_policy` (what Claude may do now, and its allowlist requests).
 - Write drafts under `drafts/` (`write_draft`, `delete_draft`); only a person promotes one.
 - Read devices: `show` for allowlisted commands (matched by command prefix), `show_many` (one command on many devices, as a job), `check` and `compliance` (both with `targets`, so a big fleet can be split). `request_allowlist_addition` asks a person to allow another `show` command in Settings.

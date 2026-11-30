@@ -97,15 +97,37 @@ def iter_paths(nodes: Sequence[ConfigNode]) -> Iterator[tuple[str, ...]]:
 
 
 def secret_key(text: str, family: PlatformFamily | str, parent: str | None = None) -> str:
-    """The part of a secret-bearing line before its first secret, else the text unchanged.
+    """Normalize a secret-bearing line for diffing, else return text unchanged.
 
-    A trailing encoding word (`plaintext`, `ciphertext`, an IOS type digit) is dropped
-    from the key: the template and the device disagree on it.
+    Lines ending right after a secret return the pre-secret prefix (with trailing
+    encoding keywords like `plaintext`, `ciphertext`, or an IOS type digit dropped).
+    Lines with non-secret parameters after a secret (such as SNMP RO/RW or ACLs)
+    keep those trailing parameters with each secret replaced by `********`.
     """
     # Sub-mode rules anchor on leading whitespace, which tree text no longer has.
     probe = (" " if parent else "") + text
-    spans = [s for r in get_driver(family).secret_rules for s in r.secret_spans(probe, parent)]
+    spans = sorted(
+        (s for r in get_driver(family).secret_rules for s in r.secret_spans(probe, parent)),
+        key=lambda sp: (sp[0], -sp[1]),
+    )
     if not spans:
         return text
-    key = probe[: min(start for start, _ in spans)].strip()
-    return _ENCODING_TAIL.sub("", key)
+    merged: list[tuple[int, int]] = []
+    for start, end in spans:
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    tail = probe[merged[-1][1] :].strip()
+    if not tail:
+        key = probe[: merged[0][0]].strip()
+        return _ENCODING_TAIL.sub("", key)
+    parts: list[str] = []
+    cursor = 0
+    for start, end in merged:
+        prefix = _ENCODING_TAIL.sub("", probe[cursor:start].rstrip())
+        parts.append(prefix)
+        parts.append("********")
+        cursor = end
+    parts.append(probe[cursor:].strip())
+    return " ".join(p.strip() for p in parts if p.strip())

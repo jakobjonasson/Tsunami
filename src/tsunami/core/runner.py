@@ -22,7 +22,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -317,6 +317,42 @@ class Runner:
             jumps[target.label] = JumpTarget(jh.host, jh.port, jump_logins[jh.credential])
 
         renderer = Renderer(self.workspace, self.app_settings, self.secrets)
+        secret_lock = threading.Lock()
+        default_prompts = targets[0].prompts if targets else {}
+
+        def resolve_secrets(
+            refs: Iterable[str], prompts: Mapping[str, Any] = default_prompts
+        ) -> dict[str, str]:
+            resolved: dict[str, str] = {}
+            groups: dict[tuple[str, str], Any] = {}
+            with secret_lock:
+                for ref in sorted(set(refs)):
+                    if ref.startswith(LOGIN_PREFIX):  # login:<name>/password or /enable
+                        name, field = ref[len(LOGIN_PREFIX) :].split("/", 1)
+                        value = getattr(self.secrets.get_login(name), field)
+                        if not value:
+                            raise TsunamiError(f"login {name!r} has no {field} value")
+                        resolved[ref] = value
+                        continue
+                    if ref.startswith(PROMPT_PREFIX):  # a password prompt: asked once per run
+                        key = ref[len(PROMPT_PREFIX) :]
+                        if key in prompts:
+                            resolved[ref] = str(prompts[key])
+                        else:
+                            resolved[ref] = str(default_prompts[key])
+                        continue
+                    customer, name, field = split_ref(ref)
+                    if field is None:
+                        resolved[ref] = self.secrets.get_secret(customer, name)
+                        continue
+                    if (customer, name) not in groups:
+                        groups[customer, name] = self.secrets.get_secret_fields(customer, name)
+                    values = groups[customer, name].values
+                    if field not in values:
+                        raise TsunamiError(f"secret {name!r} has no field {field!r}")
+                    resolved[ref] = values[field]
+            return resolved
+
         secret_values: dict[str, str] = {}
         if request.mode == RunMode.APPLY:
             refs = set()
@@ -329,28 +365,7 @@ class Runner:
                     validation=True,
                 )
                 refs.update(rendering.secret_refs)
-            groups: dict[tuple[str, str], Any] = {}
-            for ref in sorted(refs):
-                if ref.startswith(LOGIN_PREFIX):  # login:<name>/password or /enable
-                    name, field = ref[len(LOGIN_PREFIX) :].split("/", 1)
-                    value = getattr(self.secrets.get_login(name), field)
-                    if not value:
-                        raise TsunamiError(f"login {name!r} has no {field} value")
-                    secret_values[ref] = value
-                    continue
-                if ref.startswith(PROMPT_PREFIX):  # a password prompt: asked once per run
-                    secret_values[ref] = str(targets[0].prompts[ref[len(PROMPT_PREFIX) :]])
-                    continue
-                customer, name, field = split_ref(ref)
-                if field is None:
-                    secret_values[ref] = self.secrets.get_secret(customer, name)
-                    continue
-                if (customer, name) not in groups:
-                    groups[customer, name] = self.secrets.get_secret_fields(customer, name)
-                values = groups[customer, name].values
-                if field not in values:
-                    raise TsunamiError(f"secret {name!r} has no field {field!r}")
-                secret_values[ref] = values[field]
+            secret_values = resolve_secrets(refs, default_prompts)
 
         exact = list(self.secrets.secret_values(play.customer)) if _can_list(self.secrets) else []
         exact += list(secret_values.values())
@@ -400,6 +415,8 @@ class Runner:
             serial_port=request.serial_port,
             credential_notes=notes,
             approval_check=request.approval_check,
+            resolve_secrets=resolve_secrets if request.mode == RunMode.APPLY else None,
+            exact_exempt=request.exact_exempt,
         )
 
     # -- execution --------------------------------------------------------------------

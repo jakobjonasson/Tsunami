@@ -59,6 +59,7 @@ from tsunami.core.vault import VaultLocked
 from tsunami.gui import theme, wheel
 from tsunami.gui.context import AppContext
 from tsunami.gui.icons import icon
+from tsunami.gui.screens import credentials
 from tsunami.gui.screens.history import relative_time
 from tsunami.gui.shell import Shell
 from tsunami.gui.widgets.diff_view import DiffView
@@ -167,6 +168,7 @@ class BackupsTab(QWidget):
         self.device = device
         self.entries: list[BackupEntry] = []
         self._error: str | None = None
+        self._cached_redactor: Redactor | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 14, 16, 12)
@@ -272,6 +274,8 @@ class BackupsTab(QWidget):
         layout.addWidget(self.splitter, 1)
 
         ctx.jobs_changed.connect(self.refresh)
+        ctx.settings_changed.connect(self._invalidate_redactor)
+        credentials._CHANGES.changed.connect(self._invalidate_redactor)
         lock = getattr(ctx, "lock", None)
         changed = getattr(lock, "lock_changed", None)
         if changed is not None:
@@ -279,11 +283,17 @@ class BackupsTab(QWidget):
         self.refresh()
 
     def _on_lock_changed(self, _unlocked: bool = False) -> None:
+        self._cached_redactor = None
+        self._selection_changed()
+
+    def _invalidate_redactor(self) -> None:
+        self._cached_redactor = None
         self._selection_changed()
 
     # -- listing -------------------------------------------------------------------------
 
     def refresh(self) -> None:
+        self._cached_redactor = None
         selected = {e.path for e in self.selected_entries()}
         self._error = None
         try:
@@ -347,7 +357,16 @@ class BackupsTab(QWidget):
     # -- showing -------------------------------------------------------------------------
 
     def _redactor(self) -> Redactor | str:
-        return redactor_or_reason(self.ctx)
+        lock = getattr(self.ctx, "lock", None)
+        if lock is not None and not lock.unlocked:
+            self._cached_redactor = None
+            return LOCKED_TEXT
+        if self._cached_redactor is not None:
+            return self._cached_redactor
+        redactor = redactor_or_reason(self.ctx)
+        if isinstance(redactor, Redactor):
+            self._cached_redactor = redactor
+        return redactor
 
     def _say(self, text: str, caption: str = "") -> None:
         self.content_view.clear()

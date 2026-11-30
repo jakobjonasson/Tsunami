@@ -19,15 +19,19 @@ class InterfaceNameError(ValueError):
 # [0-9] rather than \d: \d also matches non-ASCII digits.
 _IOS_PHYSICAL = (
     "Ethernet|FastEthernet|GigabitEthernet|TwoGigabitEthernet|FiveGigabitEthernet|"
-    "TenGigabitEthernet|TwentyFiveGigE|FortyGigabitEthernet|FiftyGigE|HundredGigE|"
-    "TwoHundredGigE|FourHundredGigE|AppGigabitEthernet"
+    "TenGigabitEthernet|TwentyFiveGigE|TwentyFiveGigabitEthernet|FortyGigabitEthernet|"
+    "FortyGigE|FiftyGigE|HundredGigE|TwoHundredGigE|FourHundredGigE|AppGigabitEthernet|"
+    "Serial|Cellular|Management|Mgmt"
 )
 _IOS_RE = re.compile(
     rf"(?:{_IOS_PHYSICAL})[0-9]+(?:/[0-9]+){{0,3}}(?:\.[0-9]+)?"
     r"|Port-channel[0-9]+(?:\.[0-9]+)?"
-    r"|(?:Vlan|Loopback|Tunnel)[0-9]+"
+    r"|(?:Vlan|Loopback|Tunnel|BDI|Dialer|Null|Nve|Virtual-Template)[0-9]+"
 )
-_CX_RE = re.compile(r"[0-9]+/[0-9]+/[0-9]+|lag [0-9]+|vlan [0-9]+|loopback [0-9]+|mgmt")
+_CX_RE = re.compile(
+    r"[0-9]+/[0-9]+/[0-9]+(?::[0-9]+)?(?:\.[0-9]+)?"
+    r"|lag [0-9]+|vlan [0-9]+|loopback [0-9]+|tunnel [0-9]+|vxlan [0-9]+|mgmt"
+)
 _CX_VLAN_RE = re.compile(r"vlan ([0-9]+)")
 _S_RE = re.compile(r"[0-9]+|[A-Z][0-9]+|[0-9]+/[A-Z]?[0-9]+|Trk[0-9]+")
 

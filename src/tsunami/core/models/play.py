@@ -371,6 +371,13 @@ def play_findings(play: Play) -> list[Finding]:
             *(("targets",) if play.targets is not None else ("type",)),
         )
 
+    if initial and ex.backup:
+        error(
+            "initial_backup",
+            "initial plays have no existing device to back up; set backup: false",
+            "execution",
+            "backup",
+        )
     if method != ConnectionMethod.SERIAL:
         for field in ("port", "baud"):
             if getattr(play.connection, field) is not None:

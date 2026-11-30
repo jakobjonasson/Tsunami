@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tsunami.core.models.jobs import ALARM_DEVICE_STATUSES, JobRecord, JobStatus
+from tsunami.core.models.jobs import JobRecord, JobStatus
 from tsunami.core.operations import listed_with_plays
 from tsunami.gui import theme, wheel
 from tsunami.gui.context import AppContext
@@ -121,11 +121,7 @@ def _status_color(status: JobStatus) -> str:
 
 
 def _alarm_job_ids(ctx: AppContext, jobs: list[JobRecord]) -> set[str]:
-    return {
-        job.id
-        for job in jobs
-        if any(d.status in ALARM_DEVICE_STATUSES for d in ctx.history.devices(job.id))
-    }
+    return ctx.history.alarm_job_ids(job.id for job in jobs)
 
 
 class HistoryView(QWidget):

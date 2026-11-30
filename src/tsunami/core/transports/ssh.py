@@ -223,6 +223,34 @@ class SshTransport:
             raise
         return session
 
+    def check_reachable(self, target: ConnectTarget) -> bool:
+        """TCP reachability check, routed through the jump host when target.jump is set."""
+        if not target.host:
+            return False
+        if target.jump is None:
+            try:
+                with socket.create_connection((target.host, target.port), target.connect_timeout):
+                    return True
+            except OSError:
+                return False
+        store = HostKeyStore(self.paths.known_hosts_file(target.customer))
+        jump = None
+        try:
+            jump = self._jump(target, store)
+            jump.acquire(target.connect_timeout)
+        except ConnectError:
+            return False
+        try:
+            sock = jump.channel(target.host, target.port)
+            try:
+                return True
+            finally:
+                sock.close()
+        except (ConnectError, OSError):
+            return False
+        finally:
+            jump.release()
+
     def close(self) -> None:
         with self._lock:
             jumps, self._jumps = list(self._jumps.values()), {}

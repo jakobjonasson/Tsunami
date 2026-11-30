@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
@@ -173,6 +174,23 @@ class RunWizard(QWidget):
         elif customer is not None:
             self.set_customer(customer)
         self._update_buttons()
+        lock = getattr(ctx, "lock", None)
+        changed = getattr(lock, "lock_changed", None)
+        if changed is not None:
+            changed.connect(self._on_lock_changed)
+
+    def _on_lock_changed(self, unlocked: bool) -> None:
+        """Clear typed password prompts when Tsunami locks."""
+        if unlocked:
+            return
+        cleared = False
+        for field in (*self.fields.values(), *self.device_fields.values()):
+            if field.prompt.type == PromptType.PASSWORD and isinstance(field.editor, QLineEdit):
+                if field.editor.text():
+                    field.editor.clear()
+                    cleared = True
+        if cleared:
+            self._invalidate()
 
     def customer_name(self) -> str | None:
         """The customer the wizard runs for; None while a global play has none chosen."""
@@ -189,7 +207,12 @@ class RunWizard(QWidget):
     def _customer_changed(self, _index: int = 0) -> None:
         assert self.customer_combo is not None and self.ctx.workspace is not None
         customer = self.customer_combo.currentData()
-        raw = self.ctx.workspace.plays[self.path]
+        raw = self.ctx.workspace.plays.get(self.path)
+        if raw is None or raw.play is None:
+            self.shell.notify(
+                f"{self.path.as_posix()} is no longer available in the workspace.", "error"
+            )
+            return
         if customer is None:
             self.entry, self.cust = raw, None
             assert raw.play is not None

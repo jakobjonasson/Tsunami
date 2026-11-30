@@ -22,6 +22,7 @@ from typing import Any, NamedTuple
 
 from tsunami.core.issues import TsunamiError
 from tsunami.core.models.jobs import (
+    ALARM_DEVICE_STATUSES,
     TERMINAL_DEVICE_STATUSES,
     Actor,
     DeviceRecord,
@@ -471,6 +472,25 @@ class History:
     def devices(self, job_id: str) -> list[DeviceRecord]:
         rows = self._query("SELECT * FROM job_devices WHERE job_id = ? ORDER BY rowid", (job_id,))
         return [self._device(r) for r in rows]
+
+    def alarm_job_ids(self, job_ids: Iterable[str]) -> set[str]:
+        """Return the subset of job_ids that have at least one device in an alarm status."""
+        ids = list(dict.fromkeys(job_ids))
+        if not ids:
+            return set()
+        statuses = tuple(_cell(s) for s in ALARM_DEVICE_STATUSES)
+        status_marks = ",".join("?" * len(statuses))
+        found: set[str] = set()
+        for start in range(0, len(ids), 500):
+            chunk = ids[start : start + 500]
+            id_marks = ",".join("?" * len(chunk))
+            rows = self._query(
+                f"SELECT DISTINCT job_id FROM job_devices"
+                f" WHERE status IN ({status_marks}) AND job_id IN ({id_marks})",
+                (*statuses, *chunk),
+            )
+            found.update(r["job_id"] for r in rows)
+        return found
 
     # --- leases ---
 
